@@ -49,12 +49,12 @@ DbgCtl dbg_ctl_http_cache{"http_cache"};
 
 // Background fill and max_doc_size conflict with read-while-writer; validate_rww applies the same rules to the global setting.
 int8_t
-HttpCacheSM::HttpConfigAccessorImpl::get_read_while_writer() const
+HttpCacheSM::ReadPolicy::read_while_writer_mode() const
 {
-  if (_params == nullptr || _params->background_fill_threshold > 0.0 || cache_config_max_doc_size > 0) {
+  if (_config == nullptr || _config->background_fill_threshold > 0.0 || cache_config_max_doc_size > 0) {
     return 0;
   }
-  return _params->cache_enable_read_while_writer;
+  return _config->cache_enable_read_while_writer;
 }
 
 ////
@@ -383,10 +383,11 @@ HttpCacheSM::open_read(const HttpCacheKey *key, URL *url, HTTPHdr *hdr, const Ov
 {
   Action *act_return;
 
-  cache_key         = *key;
-  lookup_url        = url;
-  read_request_hdr  = hdr;
-  http_params       = HttpConfigAccessorImpl(params);
+  cache_key        = *key;
+  lookup_url       = url;
+  read_request_hdr = hdr;
+  http_params      = HttpConfigAccessorImpl(params);
+  read_policy.set_config(params);
   read_pin_in_cache = pin_in_cache;
   ink_assert(pending_action == nullptr);
   SET_HANDLER(&HttpCacheSM::state_cache_open_read);

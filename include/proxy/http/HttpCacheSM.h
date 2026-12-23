@@ -121,7 +121,7 @@ public:
   int8_t
   read_while_writer_mode() const
   {
-    return http_params.get_read_while_writer();
+    return read_policy.read_while_writer_mode();
   }
 
   bool
@@ -281,22 +281,43 @@ private:
       return this->_params->global_user_agent_header;
     }
 
-    int8_t get_read_while_writer() const override;
+  private:
+    const OverridableHttpConfigParams *_params = nullptr;
+  };
 
-    int
-    get_read_while_writer_max_retries() const override
+  class ReadPolicy : public HttpReadPolicy
+  {
+  public:
+    /// Set the configuration, which must stay valid as long as this is used.
+    void
+    set_config(const OverridableHttpConfigParams *config)
     {
-      return this->_params->cache_read_while_writer_max_retries;
+      _config = config;
+    }
+
+    /// The value of @c proxy.config.cache.enable_read_while_writer in effect.
+    int8_t read_while_writer_mode() const;
+
+    bool
+    is_read_while_writer_enabled() const override
+    {
+      return this->read_while_writer_mode() != 0;
     }
 
     int
-    get_read_while_writer_retry_delay() const override
+    read_while_writer_max_retries() const override
     {
-      return this->_params->cache_read_while_writer_retry_delay;
+      return _config->cache_read_while_writer_max_retries;
+    }
+
+    int
+    read_while_writer_retry_delay() const override
+    {
+      return _config->cache_read_while_writer_retry_delay;
     }
 
   private:
-    const OverridableHttpConfigParams *_params = nullptr;
+    const OverridableHttpConfigParams *_config = nullptr;
   };
 
   void   _schedule_read_retry();
@@ -315,7 +336,7 @@ private:
   int                    open_read_tries  = 0;
   HTTPHdr               *read_request_hdr = nullptr;
   HttpConfigAccessorImpl http_params{nullptr};
-  HttpReadPolicy         read_policy; ///< The cache uses this until cache_read_vc is closed.
+  ReadPolicy             read_policy; ///< The cache uses this until cache_read_vc is closed.
   time_t                 read_pin_in_cache = 0;
 
   // Open write parameters

@@ -615,7 +615,7 @@ private:
   HTTPInfo                             _request;
   HTTPInfo                             _variant_request; ///< _request with the field vary_on_two_lines adds
   MockHttpConfigAccessor               _params;
-  std::deque<HttpReadPolicy>           _policies; ///< One for each read, kept until every read is done.
+  std::deque<MockReadPolicy>           _policies; ///< One for each read, kept until every read is done.
   std::vector<Step>                    _steps;
   std::size_t                          _next       = 0;
   int                                  _polls      = 0;

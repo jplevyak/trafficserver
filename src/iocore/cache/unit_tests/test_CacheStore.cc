@@ -355,7 +355,7 @@ private:
   HTTPInfo               _info;  ///< The metadata to write, or the request to read with.
   HTTPInfo               _found; ///< A copy of the alternate to update.
   MockHttpConfigAccessor _params;
-  HttpReadPolicy         _policy;
+  MockReadPolicy         _policy;
   size_t                 _index = 0;
   int                    _polls = 0;
   int64_t                _count = 0; ///< Bytes read, or alternates scanned.
