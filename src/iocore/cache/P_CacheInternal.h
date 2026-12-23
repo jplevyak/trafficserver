@@ -25,7 +25,7 @@
 
 #include "P_CacheHosting.h"
 #include "iocore/eventsystem/Continuation.h"
-#include "P_CacheHttp.h"
+#include "P_CacheAlternateVector.h"
 #include "tsutil/Metrics.h"
 
 #include "CacheVC.h"
@@ -204,8 +204,8 @@ struct CacheRemoveCont : public Continuation {
 extern ClassAllocator<CacheVC, false>            cacheVConnectionAllocator;
 extern ClassAllocator<CacheEvacuateDocVC, false> cacheEvacuateDocVConnectionAllocator;
 // Function Prototypes
-int                 cache_write(CacheVC *, CacheHTTPInfoVector *);
-int                 get_alternate_index(CacheHTTPInfoVector *cache_vector, CacheKey key);
+int                 cache_write(CacheVC *, CacheAlternateVector *);
+int                 get_alternate_index(CacheAlternateVector *cache_vector, CacheKey key);
 CacheEvacuateDocVC *new_DocEvacuator(int nbytes, StripeSM *stripe);
 
 struct AIO_failure_handler : public Continuation {
@@ -259,7 +259,6 @@ free_CacheVCCommon(CacheVC *cont)
   cont->io.mutex.clear();
   cont->io.aio_result       = 0;
   cont->io.aiocb.aio_nbytes = 0;
-  cont->request.reset();
   cont->vector.clear();
   cont->vio.buffer.clear();
   cont->vio.mutex.clear();
@@ -370,7 +369,7 @@ CacheVC::die()
   if (vio.op == VIO::WRITE) {
     if (f.update && total_len) {
       ink_assert(alternate.valid());
-      alternate.object_key_set(earliest_key);
+      alternate.set_object_key(earliest_key);
     }
     if (!is_io_in_progress()) {
       SET_HANDLER(&CacheVC::openWriteClose);
@@ -538,21 +537,12 @@ struct Cache {
                  std::string_view hostname = std::string_view{}) const;
   Action *scan(Continuation *cont, std::string_view hostname = std::string_view{}, int KB_per_second = 2500) const;
 
-  Action     *open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request, const HttpConfigAccessor *params,
-                        CacheFragType type, std::string_view hostname = std::string_view{},
-                        const CacheHostRecord *volume_host_rec = nullptr) const;
-  Action     *open_write(Continuation *cont, const CacheKey *key, CacheHTTPInfo *old_info, time_t pin_in_cache = 0,
-                         CacheFragType type = CACHE_FRAG_TYPE_HTTP, std::string_view hostname = std::string_view{},
-                         const CacheHostRecord *volume_host_rec = nullptr) const;
-  static void generate_key(CryptoHash *hash, CacheURL *url);
-  static void generate_key(HttpCacheKey *hash, CacheURL *url, bool ignore_query = false, cache_generation_t generation = -1);
-
-  // These generate functions are used for backward compatibility with caches created with ATS9.2
-  // see `proxy.config.http.cache.try_compat_key_read`
-  static void generate_key92(CryptoHash *hash, CacheURL *url);
-  static void generate_key92(HttpCacheKey *hash, CacheURL *url, bool ignore_query = false, cache_generation_t generation = -1);
-
-  void vol_initialized(bool result);
+  Action *open_read(Continuation *cont, const CacheKey *key, CacheReadPolicy *policy, CacheFragType type,
+                    std::string_view hostname = std::string_view{}, const CacheHostRecord *volume_host_rec = nullptr) const;
+  Action *open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite const &write, time_t pin_in_cache = 0,
+                     CacheFragType type = CACHE_FRAG_TYPE_HTTP, std::string_view hostname = std::string_view{},
+                     const CacheHostRecord *volume_host_rec = nullptr) const;
+  void    vol_initialized(bool result);
 
   int open_done();
 
@@ -564,30 +554,20 @@ struct Cache {
 extern Cache *theCache;
 extern Cache *caches[NUM_CACHE_FRAG_TYPES];
 
-inline void
-Cache::generate_key(CryptoHash *hash, CacheURL *url)
+extern CacheAlternateCodec const *cache_alternate_codecs[NUM_CACHE_FRAG_TYPES];
+
+/// The codec for the alternates of a fragment type, or nullptr if it has none. @a frag_type may be read from disk.
+inline CacheAlternateCodec const *
+alternate_codec(unsigned int frag_type)
 {
-  url->hash_get(hash);
+  return frag_type < NUM_CACHE_FRAG_TYPES ? cache_alternate_codecs[frag_type] : nullptr;
 }
 
-inline void
-Cache::generate_key(HttpCacheKey *key, CacheURL *url, bool ignore_query, cache_generation_t generation)
+/// Whether objects of a fragment type have alternates, and so a header block that holds a vector of them.
+inline bool
+has_alternates(unsigned int frag_type)
 {
-  key->hostname = url->host_get();
-  url->hash_get(&key->hash, ignore_query, generation);
-}
-
-inline void
-Cache::generate_key92(CryptoHash *hash, CacheURL *url)
-{
-  url->hash_get92(hash);
-}
-
-inline void
-Cache::generate_key92(HttpCacheKey *key, CacheURL *url, bool ignore_query, cache_generation_t generation)
-{
-  key->hostname = url->host_get();
-  url->hash_get92(&key->hash, ignore_query, generation);
+  return alternate_codec(frag_type) != nullptr;
 }
 
 inline unsigned int

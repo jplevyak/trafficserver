@@ -33,6 +33,7 @@
 #include "mgmt/config/ConfigContextDiags.h"
 #include "mgmt/config/ConfigRegistry.h"
 #include "tscore/Filenames.h"
+#include "tscore/ink_atomic.h"
 #include "tscore/InkErrno.h"
 #include "tscore/Layout.h"
 
@@ -88,8 +89,9 @@ int     cache_config_persist_bad_disks                   = false;
 CacheStatsBlock                           cache_rsb;
 Cache                                    *theCache = nullptr;
 std::vector<std::unique_ptr<CacheDisk>>   gdisks;
-int                                       gndisks                      = 0;
-Cache                                    *caches[NUM_CACHE_FRAG_TYPES] = {nullptr};
+int                                       gndisks                                      = 0;
+Cache                                    *caches[NUM_CACHE_FRAG_TYPES]                 = {nullptr};
+CacheAlternateCodec const                *cache_alternate_codecs[NUM_CACHE_FRAG_TYPES] = {nullptr};
 Store                                     theCacheStore;
 StripeSM                                **gstripes  = nullptr;
 std::atomic<int>                          gnstripes = 0;
@@ -208,9 +210,6 @@ AIO_failure_handler::handle_disk_failure(int /* event ATS_UNUSED */, void *data)
 int
 Cache::open_done()
 {
-  Action *register_ShowCache(Continuation * c, HTTPHdr * h);
-  Action *register_ShowCacheInternal(Continuation * c, HTTPHdr * h);
-
   if (total_good_nvol == 0) {
     ready = CacheInitState::FAILED;
     cacheProcessor.cacheInitialized();
@@ -368,7 +367,7 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
   ProxyMutex   *mutex          = cont->mutex.get();
   OpenDirEntry *od             = nullptr;
   CacheVC      *c              = nullptr;
-  // Counted before the try-lock to keep gauge updates out from under the stripe mutex; see the HTTP Cache::open_read.
+  // Counted before the try-lock to keep gauge updates out from under the stripe mutex; see the other Cache::open_read.
   ts::Metrics::Gauge::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].active);
   ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].active);
   {
@@ -424,7 +423,7 @@ Lcallreturn:
   return &c->_action;
 }
 
-// main entry point for writing of non-http documents
+// main entry point for writing of documents without alternates
 Action *
 Cache::open_write(Continuation *cont, const CacheKey *key, CacheFragType frag_type, int options, time_t apin_in_cache,
                   std::string_view hostname) const
@@ -450,7 +449,7 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheFragType frag_ty
   /*
      The transition from single fragment document to a multi-fragment document
      would cause a problem if the key and the first_key collide. In case of
-     a collision, old vector data could be served to HTTP. Need to avoid that.
+     a collision, old vector data could be served as an object. Need to avoid that.
      Also, when evacuating a fragment, we have to decide if its the first_key
      or the earliest_key based on the dir_tag.
    */
@@ -458,7 +457,6 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheFragType frag_ty
     rand_CacheKey(&c->key);
   } while (DIR_MASK_TAG(c->key.slice32(2)) == DIR_MASK_TAG(c->first_key.slice32(2)));
   c->earliest_key     = c->key;
-  c->info             = nullptr;
   c->f.overwrite      = (options & CACHE_WRITE_OPT_OVERWRITE) != 0;
   c->f.close_complete = (options & CACHE_WRITE_OPT_CLOSE_COMPLETE) != 0;
   c->f.sync           = (options & CACHE_WRITE_OPT_SYNC) == CACHE_WRITE_OPT_SYNC;
@@ -559,8 +557,8 @@ Cache::scan(Continuation *cont, std::string_view hostname, int KB_per_second) co
 }
 
 Action *
-Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request, const HttpConfigAccessor *params,
-                 CacheFragType type, std::string_view hostname, const CacheHostRecord *volume_host_rec) const
+Cache::open_read(Continuation *cont, const CacheKey *key, CacheReadPolicy *policy, CacheFragType type, std::string_view hostname,
+                 const CacheHostRecord *volume_host_rec) const
 {
   if (!CacheProcessor::IsCacheReady(type)) {
     cont->handleEvent(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NOT_READY));
@@ -588,10 +586,9 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request,
       c->stripe                               = stripe;
       c->vio.op                               = VIO::READ;
       c->op_type                              = static_cast<int>(CacheOpType::Read);
-      c->request.copy_shallow(request);
-      c->frag_type = CACHE_FRAG_TYPE_HTTP;
-      c->params    = params;
-      c->od        = od;
+      c->frag_type                            = type;
+      c->policy                               = policy;
+      c->od                                   = od;
     }
     if (!lock.is_locked()) {
       SET_CONTINUATION_HANDLER(c, &CacheVC::openReadStartHead);
@@ -646,10 +643,10 @@ Lcallreturn: {
 }
 }
 
-// main entry point for writing of http documents
+// main entry point for writing of documents with alternates
 Action *
-Cache::open_write(Continuation *cont, const CacheKey *key, CacheHTTPInfo *old_info, time_t pin_in_cache, CacheFragType type,
-                  std::string_view hostname, const CacheHostRecord *volume_host_rec) const
+Cache::open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite const &write, time_t pin_in_cache,
+                  CacheFragType type, std::string_view hostname, const CacheHostRecord *volume_host_rec) const
 {
   if (!CacheProcessor::IsCacheReady(type)) {
     cont->handleEvent(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-ECACHE_NOT_READY));
@@ -657,15 +654,16 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheHTTPInfo *old_in
   }
 
   ink_assert(caches[type] == this);
+  ink_assert(has_alternates(type));
   intptr_t err        = 0;
-  int      if_writers = reinterpret_cast<uintptr_t>(old_info) == CACHE_ALLOW_MULTIPLE_WRITES;
+  int      if_writers = write.mode == CacheAlternateWrite::Mode::ADD_CONCURRENT;
   CacheVC *c          = new_CacheVC(cont);
   c->vio.op           = VIO::WRITE;
   c->first_key        = *key;
   /*
      The transition from single fragment document to a multi-fragment document
      would cause a problem if the key and the first_key collide. In case of
-     a collision, old vector data could be served to HTTP. Need to avoid that.
+     a collision, old vector data could be served as an object. Need to avoid that.
      Also, when evacuating a fragment, we have to decide if its the first_key
      or the earliest_key based on the dir_tag.
    */
@@ -673,45 +671,46 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheHTTPInfo *old_in
     rand_CacheKey(&c->key);
   } while (DIR_MASK_TAG(c->key.slice32(2)) == DIR_MASK_TAG(c->first_key.slice32(2)));
   c->earliest_key  = c->key;
-  c->frag_type     = CACHE_FRAG_TYPE_HTTP;
+  c->frag_type     = type;
   c->stripe        = key_to_stripe(key, hostname, volume_host_rec);
   StripeSM *stripe = c->stripe;
-  c->info          = old_info;
-  if (c->info && reinterpret_cast<uintptr_t>(old_info) != CACHE_ALLOW_MULTIPLE_WRITES) {
+
+  c->f.allow_multiple_writers = if_writers;
+  if (write.mode == CacheAlternateWrite::Mode::UPDATE) {
     /*
        Update has the following code paths :
        a) Update alternate header only :
        In this case the vector has to be rewritten. The content
        length(update_len) and the key for the document are set in the
-       new_info in the set_http_info call.
-       HTTP OPERATIONS
-       open_write with info set
-       set_http_info new_info
+       new alternate in the set_alternate call.
+       OPERATIONS
+       open_write to update
+       set_alternate new alternate
        (total_len == 0)
        close
        b) Update alternate and data
        In this case both the vector and the data needs to be rewritten.
        This case is similar to the standard write of a document case except
-       that the new_info is inserted into the vector at the alternate_index
+       that the new alternate is inserted into the vector at the alternate_index
        (overwriting the old alternate) rather than the end of the vector.
-       HTTP OPERATIONS
-       open_write with info set
-       set_http_info new_info
+       OPERATIONS
+       open_write to update
+       set_alternate new alternate
        do_io_write =>  (total_len > 0)
        close
        c) Delete an alternate
        The vector may need to be deleted (if there was only one alternate) or
        rewritten (if there were more than one alternate).
-       HTTP OPERATIONS
-       open_write with info set
+       OPERATIONS
+       open_write to update
        close
      */
     c->f.update = 1;
     c->op_type  = static_cast<int>(CacheOpType::Update);
     DDbg(dbg_ctl_cache_update, "Update called");
-    old_info->object_key_get(&c->update_key);
+    c->update_key = write.update_key;
     ink_assert(!(c->update_key.is_zero()));
-    c->update_len = old_info->object_size_get();
+    c->update_len = write.update_size;
   } else {
     c->op_type = static_cast<int>(CacheOpType::Write);
   }

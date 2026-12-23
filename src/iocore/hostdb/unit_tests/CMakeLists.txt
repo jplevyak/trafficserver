@@ -53,6 +53,7 @@ set(HOSTDB_LINK_GROUP_LIBS
     ts::overridable_txn_vars
     ts::http
     ts::http_remap
+    ts::httpcache
 )
 if(TS_USE_QUIC OR TS_USE_QMUX)
   list(APPEND HOSTDB_LINK_GROUP_LIBS quic http3)

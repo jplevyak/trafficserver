@@ -108,7 +108,7 @@ enum CacheScanResult {
 };
 
 enum CacheDataType {
-  CACHE_DATA_HTTP_INFO = VCONNECTION_CACHE_DATA_BASE,
+  CACHE_DATA_ALTERNATE = VCONNECTION_CACHE_DATA_BASE,
   CACHE_DATA_KEY,
   CACHE_DATA_RAM_CACHE_HIT_FLAG,
 };
@@ -128,8 +128,7 @@ struct HttpCacheKey {
   CacheKey         hash;
 };
 
-#define CACHE_ALLOW_MULTIPLE_WRITES 1
-#define CACHE_EXPECTED_SIZE         32768
+#define CACHE_EXPECTED_SIZE 32768
 
 /* uses of the CacheKey
    word(0) - cache partition segment

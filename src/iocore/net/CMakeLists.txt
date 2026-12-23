@@ -206,6 +206,7 @@ if(BUILD_TESTING)
       ts::overridable_txn_vars
       ts::http
       ts::http_remap
+      ts::httpcache
   )
   if(TS_USE_QUIC OR TS_USE_QMUX)
     list(APPEND LINK_GROUP_LIBS quic http3)

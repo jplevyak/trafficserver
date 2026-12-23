@@ -394,7 +394,7 @@ allocated a directory entry and the key for that entry is stored in the first
 fragment metadata.
 
 Prior to version 4.0.1, the header data was stored in the
-:cpp:class:`CacheHTTPInfoVector` class which was marshaled to a variable length
+:cpp:class:`CacheAlternateVector` class which was marshaled to a variable length
 area of the on disk image, followed by information about additional fragments
 if needed to store the object.
 
@@ -406,7 +406,7 @@ if needed to store the object.
 This had the problem that with only one fragment table it could not be reliable
 for objects with more than one alternate [#multiple-alternates]_. Therefore, the
 fragment data was moved from being a separate variable length section of the
-metadata to being directly incorporated in to the :cpp:class:`CacheHTTPInfoVector`,
+metadata to being directly incorporated in to the :cpp:class:`CacheAlternateVector`,
 yielding a layout of the following form.
 
 .. figure:: images/cache-doc-layout-4-0-1.png
@@ -430,7 +430,7 @@ alternate non-resident. *Small* is defined as a length smaller than
 
 .. note::
 
-   The :cpp:class:`CacheHTTPInfoVector` is stored only in the first ``Doc``.
+   The :cpp:class:`CacheAlternateVector` is stored only in the first ``Doc``.
    Subsequent ``Doc`` instances for the object, including the earliest ``Doc``,
    should have an ``hlen`` of zero and if not, it is ignored.
 

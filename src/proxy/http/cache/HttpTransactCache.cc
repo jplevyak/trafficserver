@@ -21,14 +21,13 @@
   limitations under the License.
  */
 
-#include "P_CacheHttp.h"
-
 #include "api/APIHook.h"
 #include "api/InkAPIInternal.h"
 #include "api/HttpAPIHooks.h"
-#include "iocore/cache/HttpTransactCache.h"
+#include "proxy/http/HttpTransactCache.h"
 #include "proxy/hdrs/HTTP.h"
 #include "proxy/hdrs/HttpCompat.h"
+#include "proxy/http/HttpCache.h"
 #include "tscore/ink_time.h"
 #include "tsutil/StringCompare.h"
 
@@ -180,7 +179,7 @@ is_empty(char *s)
 
 */
 int
-HttpTransactCache::SelectFromAlternates(CacheHTTPInfoVector *cache_vector, HTTPHdr *client_request,
+HttpTransactCache::SelectFromAlternates(std::span<CacheAlternate const> alternates, HTTPHdr *client_request,
                                         const HttpConfigAccessor *http_config_params)
 {
   time_t current_age, best_age = CacheHighAgeWatermark;
@@ -189,7 +188,7 @@ HttpTransactCache::SelectFromAlternates(CacheHTTPInfoVector *cache_vector, HTTPH
   float  best_Q         = -1.0;
   float  unacceptable_Q = 0.0;
 
-  int alt_count = cache_vector->count();
+  int alt_count = static_cast<int>(alternates.size());
   if (alt_count == 0) {
     return -1;
   }
@@ -208,7 +207,8 @@ HttpTransactCache::SelectFromAlternates(CacheHTTPInfoVector *cache_vector, HTTPH
 
   for (int i = 0; i < alt_count; i++) {
     float          Q;
-    CacheHTTPInfo *obj             = cache_vector->get(i);
+    CacheAlternate alternate       = alternates[i];
+    HTTPInfo      *obj             = http_info(&alternate);
     HTTPHdr       *cached_request  = obj->request_get();
     HTTPHdr       *cached_response = obj->response_get();
 

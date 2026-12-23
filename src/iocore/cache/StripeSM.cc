@@ -996,7 +996,7 @@ StripeSM::_copy_writer_to_aggregation(CacheVC *vc)
   Doc           *doc         = this->_write_buffer.emplace(this->round_to_approx_size(len));
   IOBufferBlock *res_alt_blk = nullptr;
 
-  ink_assert(vc->frag_type != CACHE_FRAG_TYPE_HTTP || len != sizeof(Doc));
+  ink_assert(!has_alternates(vc->frag_type) || len != sizeof(Doc));
   ink_assert(this->round_to_approx_size(len) == vc->agg_len);
   // update copy of directory entry for this document
   dir_set_approx_size(&vc->dir, vc->agg_len);
@@ -1049,7 +1049,7 @@ StripeSM::_copy_writer_to_aggregation(CacheVC *vc)
   if (cache_config_enable_checksum) {
     doc->calculate_checksum();
   }
-  if (vc->frag_type == CACHE_FRAG_TYPE_HTTP && vc->f.single_fragment) {
+  if (has_alternates(vc->frag_type) && vc->f.single_fragment) {
     ink_assert(doc->hlen);
   }
 
@@ -1100,20 +1100,18 @@ update_document_key(CacheVC *vc, Doc *doc)
 static void
 update_header_info(CacheVC *vc, Doc *doc)
 {
-  if (vc->frag_type == CACHE_FRAG_TYPE_HTTP) {
+  if (has_alternates(vc->frag_type)) {
     ink_assert(vc->write_vector->count() > 0);
     if (!vc->f.update && !vc->f.evac_vector) {
       ink_assert(!(vc->first_key.is_zero()));
-      CacheHTTPInfo *http_info = vc->write_vector->get(vc->alternate_index);
-      http_info->object_size_set(vc->total_len);
+      vc->write_vector->get(vc->alternate_index)->set_object_size(vc->total_len);
     }
     // update + data_written =>  Update case (b)
     // need to change the old alternate's object length
     if (vc->f.update && vc->total_len) {
-      CacheHTTPInfo *http_info = vc->write_vector->get(vc->alternate_index);
-      http_info->object_size_set(vc->total_len);
+      vc->write_vector->get(vc->alternate_index)->set_object_size(vc->total_len);
     }
-    ink_assert(!(((uintptr_t)&doc->hdr()[0]) & HDR_PTR_ALIGNMENT_MASK));
+    ink_assert(!(((uintptr_t)&doc->hdr()[0]) & (sizeof(uint64_t) - 1)));
     ink_assert(vc->header_len == vc->write_vector->marshal(doc->hdr(), vc->header_len));
   } else {
     memcpy(doc->hdr(), vc->header_to_write, vc->header_len);

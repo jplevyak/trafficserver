@@ -43,6 +43,7 @@
 #include "tscore/Diags.h"
 #include "tscore/Filenames.h"
 #include "tscore/ink_assert.h"
+#include "tscore/ink_atomic.h"
 #include "tscore/ink_memory.h"
 #include "tscore/ink_platform.h"
 #include "tscore/Layout.h"
@@ -392,6 +393,12 @@ CacheProcessor::stop()
 {
 }
 
+void
+CacheProcessor::set_alternate_codec(CacheFragType frag_type, CacheAlternateCodec const *codec)
+{
+  cache_alternate_codecs[frag_type] = codec;
+}
+
 int
 CacheProcessor::dir_check(bool /* afix ATS_UNUSED */)
 {
@@ -440,17 +447,17 @@ CacheProcessor::lookup(Continuation *cont, const HttpCacheKey *key, CacheFragTyp
 }
 
 Action *
-CacheProcessor::open_read(Continuation *cont, const HttpCacheKey *key, CacheHTTPHdr *request, const HttpConfigAccessor *params,
-                          CacheFragType frag_type, const CacheHostRecord *volume_host_rec)
+CacheProcessor::open_read(Continuation *cont, const HttpCacheKey *key, CacheReadPolicy *policy, CacheFragType frag_type,
+                          const CacheHostRecord *volume_host_rec)
 {
-  return caches[frag_type]->open_read(cont, &key->hash, request, params, frag_type, key->hostname, volume_host_rec);
+  return caches[frag_type]->open_read(cont, &key->hash, policy, frag_type, key->hostname, volume_host_rec);
 }
 
 Action *
-CacheProcessor::open_write(Continuation *cont, const HttpCacheKey *key, CacheHTTPInfo *old_info, time_t pin_in_cache,
+CacheProcessor::open_write(Continuation *cont, const HttpCacheKey *key, CacheAlternateWrite const &write, time_t pin_in_cache,
                            CacheFragType frag_type, const CacheHostRecord *volume_host_rec)
 {
-  return caches[frag_type]->open_write(cont, &key->hash, old_info, pin_in_cache, frag_type, key->hostname, volume_host_rec);
+  return caches[frag_type]->open_write(cont, &key->hash, write, pin_in_cache, frag_type, key->hostname, volume_host_rec);
 }
 
 //----------------------------------------------------------------------------

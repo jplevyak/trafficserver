@@ -25,16 +25,12 @@
 #include "iocore/cache/CacheDefs.h"
 #include "P_CacheDisk.h"
 #include "P_CacheDoc.h"
-#include "P_CacheHttp.h"
+#include "P_CacheAlternateVector.h"
 #include "P_CacheInternal.h"
 #include "Stripe.h"
 
 // must be included after the others
 #include "CacheVC.h"
-
-// hdrs
-#include "proxy/hdrs/HTTP.h"
-#include "proxy/hdrs/MIME.h"
 
 // aio
 #include "iocore/aio/AIO.h"
@@ -212,7 +208,7 @@ CacheVC::do_io_write(Continuation *c, int64_t nbytes, IOBufferReader *abuf, bool
     // write represents a header-only update.
     f.allow_empty_doc = 1;
     if (alternate.valid()) {
-      alternate.object_size_set(0);
+      alternate.set_object_size(0);
     }
   }
   if (c && !trigger && !recursive) {
@@ -230,7 +226,7 @@ CacheVC::do_io_close(int alerrno)
     // at zero after the response framing was parsed.
     f.allow_empty_doc = 1;
     if (alternate.valid()) {
-      alternate.object_size_set(0);
+      alternate.set_object_size(0);
     }
   }
   int previous_closed = closed;
@@ -280,8 +276,8 @@ bool
 CacheVC::get_data(int i, void *data)
 {
   switch (i) {
-  case CACHE_DATA_HTTP_INFO:
-    *(static_cast<CacheHTTPInfo **>(data)) = &alternate;
+  case CACHE_DATA_ALTERNATE:
+    *(static_cast<CacheAlternate **>(data)) = &alternate;
     return true;
   case CACHE_DATA_RAM_CACHE_HIT_FLAG:
     *(static_cast<int *>(data)) = f.doc_from_ram_cache;
@@ -313,21 +309,18 @@ CacheVC::dead(int /* event ATS_UNUSED */, Event * /*e ATS_UNUSED */)
 }
 
 bool
-CacheVC::unmarshal_http_info(Doc *doc, Ptr<IOBufferData> &buf)
+CacheVC::unmarshal_alternates(Doc *doc, Ptr<IOBufferData> &buf)
 {
-  using UnmarshalFunc              = int(char *buf, int len, RefCountObj *block_ref);
-  UnmarshalFunc    *unmarshal_func = &HTTPInfo::unmarshal;
-  ts::VersionNumber version(doc->v_major, doc->v_minor);
+  CacheAlternateCodec const *codec = alternate_codec(doc->doc_type);
+  ts::VersionNumber          version(doc->v_major, doc->v_minor);
+
+  ink_release_assert(codec != nullptr);
 
   // hlen is unsigned and the walk below is not. Narrowing a header length this large would
   // make the walk negative, skipping it and reporting success on a block nothing decoded.
   if (doc->hlen > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-    Warning("CacheVC::unmarshal_http_info: header length %u exceeds the maximum - corrupt cache entry", doc->hlen);
+    Warning("CacheVC::unmarshal_alternates: header length %u exceeds the maximum - corrupt cache entry", doc->hlen);
     return false;
-  }
-
-  if (version < CACHE_DB_FRAG_OFFSET_TABLE_VERSION) {
-    unmarshal_func = &HTTPInfo::unmarshal_v24_1;
   }
 
   char *tmp = doc->hdr();
@@ -335,14 +328,14 @@ CacheVC::unmarshal_http_info(Doc *doc, Ptr<IOBufferData> &buf)
   while (len > 0) {
     // The decoders read the alt header before they check any length, so a tail too short
     // to hold one has to be rejected here rather than passed down.
-    if (static_cast<size_t>(len) < sizeof(HTTPCacheAlt)) {
-      Warning("CacheVC::unmarshal_http_info: header block ends mid alternate - corrupt cache entry");
+    if (len < codec->min_marshal_length()) {
+      Warning("CacheVC::unmarshal_alternates: header block ends mid alternate - corrupt cache entry");
       return false;
     }
-    int r = unmarshal_func(tmp, len, buf.get());
+    int r = codec->unmarshal(tmp, len, version, buf.get());
 
     if (r < 0) {
-      ink_assert(!"CacheVC::unmarshal_http_info: HTTPInfo unmarshal failed");
+      ink_assert(!"CacheVC::unmarshal_alternates: unmarshal failed");
       return false;
     }
     len -= r;
@@ -434,13 +427,12 @@ CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
           okay       = 0;
         }
       }
-      bool http_copy_hdr = false;
-      http_copy_hdr =
-        cache_config_ram_cache_compress && !f.doc_from_ram_cache && doc->doc_type == CACHE_FRAG_TYPE_HTTP && doc->hlen;
-      // If http doc we need to unmarshal the headers before putting in the ram cache
+      bool copy_hdr = false;
+      copy_hdr      = cache_config_ram_cache_compress && !f.doc_from_ram_cache && has_alternates(doc->doc_type) && doc->hlen;
+      // If the doc has alternates we need to unmarshal the headers before putting in the ram cache
       // unless it could be compressed
-      if (!http_copy_hdr && doc->doc_type == CACHE_FRAG_TYPE_HTTP && doc->hlen && okay) {
-        okay = CacheVC::unmarshal_http_info(doc, buf);
+      if (!copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
+        okay = CacheVC::unmarshal_alternates(doc, buf);
       }
       // Put the request in the ram cache only if its a open_read or lookup
       if (vio.op == VIO::READ && okay) {
@@ -458,7 +450,7 @@ CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
                         (doc_len && static_cast<int64_t>(doc_len) < effective_cutoff) || !effective_cutoff);
         if (cutoff_check && !f.doc_from_ram_cache) {
           uint64_t o = dir_offset(&dir);
-          stripe->ram_cache->put(read_key, buf.get(), doc->len, http_copy_hdr, o);
+          stripe->ram_cache->put(read_key, buf.get(), doc->len, copy_hdr, o);
         }
         if (!doc_len) {
           // keep a pointer to it. In case the state machine decides to
@@ -470,8 +462,8 @@ CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
         }
       } // end VIO::READ check
       // If it could be compressed, unmarshal after
-      if (http_copy_hdr && doc->doc_type == CACHE_FRAG_TYPE_HTTP && doc->hlen && okay) {
-        okay = CacheVC::unmarshal_http_info(doc, buf);
+      if (copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
+        okay = CacheVC::unmarshal_alternates(doc, buf);
       }
       if (!okay) {
         doc->magic = DOC_CORRUPT;
@@ -499,7 +491,7 @@ CacheVC::handleRead(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     io.aio_result        = io.aiocb.aio_nbytes;
 
     Doc *doc = reinterpret_cast<Doc *>(buf->data());
-    if (cache_config_ram_cache_compress && doc->doc_type == CACHE_FRAG_TYPE_HTTP && doc->hlen) {
+    if (cache_config_ram_cache_compress && has_alternates(doc->doc_type) && doc->hlen) {
       SET_HANDLER(&CacheVC::handleReadDone);
       return EVENT_RETURN;
     }
@@ -789,7 +781,7 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       continue;
     }
 
-    if (doc->doc_type != CACHE_FRAG_TYPE_HTTP || !doc->hlen) {
+    if (!has_alternates(doc->doc_type) || !doc->hlen) {
       goto Lskip;
     }
 
@@ -809,17 +801,17 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       // Bounds-check in unsigned domain: doc must lie within the
       // buffer, with room for the Doc header, and doc->hlen must
       // fit in the remaining bytes before doc->hdr() and
-      // unmarshal_http_info walk it.
+      // unmarshal_alternates walk it.
       if (io.aiocb.aio_nbytes < doc_off || (io.aiocb.aio_nbytes - doc_off) < sizeof(Doc) ||
           (io.aiocb.aio_nbytes - doc_off - sizeof(Doc)) < doc->hlen) {
         might_need_overlap_read = true;
         goto Lskip;
       }
     }
-    if (!CacheVC::unmarshal_http_info(doc, buf)) {
+    if (!CacheVC::unmarshal_alternates(doc, buf)) {
       goto Lskip;
     }
-    if (this->load_http_info(&vector, doc) != doc->hlen) {
+    if (this->load_alternates(&vector, doc) != doc->hlen) {
       goto Lskip;
     }
     changed         = false;
@@ -829,14 +821,14 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
         goto Lskip;
       }
       if (!hostinfo_copied) {
-        auto host{vector.get(i)->request_get()->host_get()};
+        auto host{vector.get(i)->hostname()};
         hlen = static_cast<int>(host.length());
         memccpy(hname, host.data(), 0, 500);
         hname[hlen] = 0;
         Dbg(dbg_ctl_cache_scan, "hostname = '%s', hostlen = %d", hname, hlen);
         hostinfo_copied = true;
       }
-      vector.get(i)->object_key_get(&key);
+      key             = vector.get(i)->object_key();
       alternate_index = i;
       // verify that the earliest block exists, reducing 'false hit' callbacks
       if (!(key == doc->key)) {
@@ -883,13 +875,13 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
         ink_assert(hostinfo_copied);
         SET_HANDLER(&CacheVC::scanRemoveDone);
         // force remove even if there is a writer
-        cacheProcessor.remove(this, &doc->first_key, CACHE_FRAG_TYPE_HTTP,
+        cacheProcessor.remove(this, &doc->first_key, static_cast<CacheFragType>(doc->doc_type),
                               std::string_view{hname, static_cast<std::string_view::size_type>(hlen)});
         return EVENT_CONT;
       } else {
         offset            = reinterpret_cast<char *>(doc) - buf->data();
         write_len         = 0;
-        frag_type         = CACHE_FRAG_TYPE_HTTP;
+        frag_type         = static_cast<CacheFragType>(doc->doc_type);
         f.use_first_key   = 1;
         f.evac_vector     = 1;
         alternate_index   = CACHE_ALT_REMOVED;
@@ -1083,48 +1075,28 @@ CacheVC::scanUpdateDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   }
 }
 
-// set_http_info must be called before do_io_write
-// cluster vc does an optimization where it calls do_io_write() before
-// calling set_http_info(), but it guarantees that the info will
-// be set before transferring any bytes
 void
-CacheVC::set_http_info(CacheHTTPInfo *ainfo)
+CacheVC::set_alternate(CacheAlternate new_alternate, bool is_empty)
 {
   ink_assert(!total_len);
   if (f.update) {
-    ainfo->object_key_set(update_key);
-    ainfo->object_size_set(update_len);
+    new_alternate.set_object_key(update_key);
+    new_alternate.set_object_size(update_len);
   } else {
-    ainfo->object_key_set(earliest_key);
+    new_alternate.set_object_key(earliest_key);
     // don't know the total len yet
   }
 
-  MIMEField *field = ainfo->m_alt->m_response_hdr.field_find(static_cast<std::string_view>(MIME_FIELD_CONTENT_LENGTH));
-  if ((field && !field->value_get_int64()) || ainfo->m_alt->m_response_hdr.status_get() == HTTPStatus::NO_CONTENT ||
-      (f.allow_empty_doc && vio.nbytes == 0)) {
+  if (is_empty || (f.allow_empty_doc && vio.nbytes == 0)) {
     f.allow_empty_doc = 1;
     // Set the object size here to zero in case this is a cache replace where the new object
     // length is zero but the old object was not.
-    ainfo->object_size_set(0);
+    new_alternate.set_object_size(0);
   } else {
     f.allow_empty_doc = 0;
   }
 
-  alternate.copy_shallow(ainfo);
-  ainfo->clear();
-}
-
-void
-CacheVC::get_http_info(CacheHTTPInfo **ainfo)
-{
-  *ainfo = &(this)->alternate;
-}
-
-HTTPInfo::FragOffset *
-CacheVC::get_frag_table()
-{
-  ink_assert(alternate.valid());
-  return alternate.valid() ? alternate.get_frag_table() : nullptr;
+  alternate = new_alternate;
 }
 
 bool

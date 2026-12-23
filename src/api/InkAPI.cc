@@ -65,8 +65,7 @@
 #include "../iocore/net/P_Net.h"
 #include "../iocore/net/P_UnixNet.h"
 #include "../iocore/net/P_SSLNetVConnection.h"
-#include "../iocore/cache/P_CacheHttp.h"
-#include "../iocore/cache/CacheVC.h"
+#include "proxy/http/HttpCache.h"
 #include "records/RecCore.h"
 #include "../records/P_RecCore.h"
 #include "../records/P_RecDefs.h"
@@ -3301,19 +3300,15 @@ TSCacheHttpInfoRespSet(TSCacheHttpInfo infop, TSMBuffer bufp, TSMLoc obj)
 int
 TSCacheHttpInfoVector(TSCacheHttpInfo infop, void *data, int length)
 {
-  CacheHTTPInfo      *info = reinterpret_cast<CacheHTTPInfo *>(infop);
-  CacheHTTPInfoVector vector;
-
-  vector.insert(info);
-
-  int size = vector.marshal_length();
+  CacheHTTPInfo *info = reinterpret_cast<CacheHTTPInfo *>(infop);
+  int            size = info->marshal_length();
 
   if (size > length) {
     // error
     return 0;
   }
 
-  return vector.marshal(static_cast<char *>(data), length);
+  return info->marshal(static_cast<char *>(data), length);
 }
 
 void
@@ -6642,7 +6637,7 @@ TSVConnCacheObjectSizeGet(TSVConn connp)
 {
   sdk_assert(sdk_sanity_check_iocore_structure(connp) == TS_SUCCESS);
 
-  CacheVC *vc = reinterpret_cast<CacheVC *>(connp);
+  CacheVConnection *vc = reinterpret_cast<CacheVConnection *>(connp);
   return vc->get_object_size();
 }
 
@@ -6651,9 +6646,9 @@ TSVConnCacheHttpInfoSet(TSVConn connp, TSCacheHttpInfo infop)
 {
   sdk_assert(sdk_sanity_check_iocore_structure(connp) == TS_SUCCESS);
 
-  CacheVC *vc = reinterpret_cast<CacheVC *>(connp);
-  if (static_cast<CacheOpType>(vc->op_type) == CacheOpType::Scan) {
-    vc->set_http_info(reinterpret_cast<CacheHTTPInfo *>(infop));
+  CacheVConnection *vc = reinterpret_cast<CacheVConnection *>(connp);
+  if (vc->is_scan()) {
+    cache_set_http_info(vc, reinterpret_cast<CacheHTTPInfo *>(infop));
   }
 }
 

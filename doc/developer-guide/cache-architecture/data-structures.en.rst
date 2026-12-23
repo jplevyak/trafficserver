@@ -100,11 +100,33 @@ Data Structures
 
    Holds the data from a line in :file:`cache.config`.
 
-.. class:: CacheHTTPInfoVector
+.. class:: CacheAlternateVector
 
-   Defined in :ts:git:`iocore/cache/P_CacheHttp.h`. This is an array of :class:`HTTPInfo`
-   objects and serves as the repository of information about alternates of an
+   Defined in :ts:git:`src/iocore/cache/P_CacheAlternateVector.h`. This is an array of
+   :class:`CacheAlternate` objects and serves as the repository of information about alternates of an
    object. It is marshaled as part of the metadata for an object in the cache.
+
+.. class:: CacheAlternate
+
+   Defined in :ts:git:`include/iocore/cache/CacheAlternate.h`.
+
+   A handle to the metadata of an :term:`alternate`. The cache does not know what the metadata says. It
+   uses the :class:`CacheAlternateCodec` that the protocol registered for the fragment type.
+
+.. class:: CacheAlternateCodec
+
+   Defined in :ts:git:`include/iocore/cache/CacheAlternate.h`.
+
+   What a protocol implements to have the cache store its metadata: how to copy, marshal and unmarshal
+   an alternate, and how to reach the key, size and fragment offsets the stored format keeps in it.
+   The one for HTTP is in :ts:git:`src/proxy/http/cache/HttpCache.cc`.
+
+.. class:: CacheReadPolicy
+
+   Defined in :ts:git:`include/iocore/cache/CacheReadPolicy.h`.
+
+   The decisions a read leaves to its client, such as which alternate to read. For HTTP this is
+   ``HttpReadPolicy``, which runs the ``TS_HTTP_SELECT_ALT_HOOK`` plugins.
 
 .. class:: HTTPInfo
 

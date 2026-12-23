@@ -36,6 +36,7 @@
 #include "iocore/eventsystem/ConfigProcessor.h"
 #include "proxy/hdrs/URL.h"
 #include "proxy/hdrs/HTTP.h"
+#include "proxy/http/HttpCache.h"
 #include "proxy/http/HttpConfig.h"
 
 class HttpSM;
@@ -314,6 +315,7 @@ private:
   int                    open_read_tries  = 0;
   HTTPHdr               *read_request_hdr = nullptr;
   HttpConfigAccessorImpl http_params{nullptr};
+  HttpReadPolicy         read_policy; ///< The cache uses this until cache_read_vc is closed.
   time_t                 read_pin_in_cache = 0;
 
   // Open write parameters

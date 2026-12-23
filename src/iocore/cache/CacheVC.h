@@ -40,7 +40,6 @@
 #include <cstdint>
 
 class Stripe;
-class HttpConfigAccessor;
 
 struct WriterCandidates;
 
@@ -213,23 +212,30 @@ struct CacheVC : public CacheVConnection {
 
   void    cancel_trigger();
   int64_t get_object_size() override;
-  void    set_http_info(CacheHTTPInfo *info) override;
-  void    get_http_info(CacheHTTPInfo **info) override;
-  /** Get the fragment table.
-      @return The address of the start of the fragment table,
-      or @c nullptr if there is no fragment table.
-  */
-  virtual HTTPInfo::FragOffset *get_frag_table();
+  void    set_alternate(CacheAlternate alternate, bool is_empty) override;
+
+  CacheAlternate *
+  get_alternate() override
+  {
+    return &alternate;
+  }
+
+  bool
+  is_scan() const override
+  {
+    return static_cast<CacheOpType>(op_type) == CacheOpType::Scan;
+  }
+
   /** Unmarshal every alt in @a doc's header block, selecting the decoder for the
       version @a doc was written with and repairing anything that version left stale.
       @return @c true if the whole block was unmarshalled.
    */
-  static bool unmarshal_http_info(struct Doc *doc, Ptr<IOBufferData> &buf);
+  static bool unmarshal_alternates(struct Doc *doc, Ptr<IOBufferData> &buf);
   /** Load alt pointers from an already unmarshalled header block.
       The block may be shared with other readers, so it must not be modified here.
       @return Length of header data used for alternates.
    */
-  uint32_t load_http_info(CacheHTTPInfoVector *info, struct Doc *doc, RefCountObj *block_ptr = nullptr);
+  uint32_t load_alternates(CacheAlternateVector *info, struct Doc *doc, RefCountObj *block_ptr = nullptr);
   bool     is_pread_capable() override;
   bool     set_pin_in_cache(time_t time_pin) override;
   time_t   get_pin_in_cache() override;
@@ -247,14 +253,13 @@ struct CacheVC : public CacheVConnection {
   // These variables are individually cleared or reset when the
   // CacheVC is freed. All these variables must be reset/cleared
   // in free_CacheVC.
-  Action              _action;
-  CacheHTTPHdr        request;
-  CacheHTTPInfoVector vector;
-  CacheHTTPInfo       alternate;
-  Ptr<IOBufferData>   buf;
-  Ptr<IOBufferData>   first_buf;
-  Ptr<IOBufferBlock>  blocks; // data available to write
-  Ptr<IOBufferBlock>  writer_buf;
+  Action               _action;
+  CacheAlternateVector vector;
+  CacheAlternate       alternate;
+  Ptr<IOBufferData>    buf;
+  Ptr<IOBufferData>    first_buf;
+  Ptr<IOBufferBlock>   blocks; // data available to write
+  Ptr<IOBufferBlock>   writer_buf;
 
   OpenDirEntry *od = nullptr;
   AIOCallback   io;
@@ -267,65 +272,64 @@ struct CacheVC : public CacheVConnection {
   // Every allocation constructs the CacheVC, including one taken from
   // a freelist, so a recycled CacheVC starts with these values too.
   // Give every new member in this region a default member initializer.
-  VIO                       vio;
-  CacheFragType             frag_type      = CACHE_FRAG_TYPE_NONE;
-  CacheHTTPInfo            *info           = nullptr;
-  CacheHTTPInfoVector      *write_vector   = nullptr;
-  const HttpConfigAccessor *params         = nullptr;
-  int                       header_len     = 0; // for communicating with agg_copy
-  int                       frag_len       = 0; // for communicating with agg_copy
-  uint32_t                  write_len      = 0; // for communicating with agg_copy
-  uint32_t                  agg_len        = 0; // for communicating with aggWrite
-  uint32_t                  write_serial   = 0; // serial of the final write for SYNC
-  StripeSM                 *stripe         = nullptr;
-  const Dir                *last_collision = nullptr;
-  Event                    *trigger        = nullptr;
-  CacheKey                 *read_key       = nullptr;
-  ContinuationHandler       save_handler;
-  uint32_t                  pin_in_cache = 0;
-  ink_hrtime                start_time   = 0;
-  int                       op_type = 0; // Index into the metrics array for this operation, rather than a CacheOpType (fewer casts)
-  int                       recursive       = 0;
-  int                       closed          = 0;
-  uint64_t                  seek_to         = 0; // pread offset
-  int64_t                   offset          = 0; // offset into 'blocks' of data to write
-  int64_t                   writer_offset   = 0; // offset of the writer for reading from a writer
-  int64_t                   length          = 0; // length of data available to write
-  int64_t                   doc_pos         = 0; // read position in 'buf'
-  uint64_t                  write_pos       = 0; // length written
-  uint64_t                  total_len       = 0; // total length written and available to write
-  uint64_t                  doc_len         = 0; // total_length (of the selected alternate for HTTP)
-  uint64_t                  update_len      = 0;
-  int                       fragment        = 0;
-  int                       scan_msec_delay = 0;
-  CacheVC                  *write_vc        = nullptr;
-  std::string_view          hostname;
-  int                       header_to_write_len = 0;
-  void                     *header_to_write     = nullptr;
-  short                     writer_lock_retry   = 0;
+  VIO                   vio;
+  CacheFragType         frag_type      = CACHE_FRAG_TYPE_NONE;
+  CacheAlternateVector *write_vector   = nullptr;
+  CacheReadPolicy      *policy         = nullptr; // how to read, or nullptr to take the first alternate
+  int                   header_len     = 0;       // for communicating with agg_copy
+  int                   frag_len       = 0;       // for communicating with agg_copy
+  uint32_t              write_len      = 0;       // for communicating with agg_copy
+  uint32_t              agg_len        = 0;       // for communicating with aggWrite
+  uint32_t              write_serial   = 0;       // serial of the final write for SYNC
+  StripeSM             *stripe         = nullptr;
+  const Dir            *last_collision = nullptr;
+  Event                *trigger        = nullptr;
+  CacheKey             *read_key       = nullptr;
+  ContinuationHandler   save_handler;
+  uint32_t              pin_in_cache = 0;
+  ink_hrtime            start_time   = 0;
+  int                   op_type   = 0; // Index into the metrics array for this operation, rather than a CacheOpType (fewer casts)
+  int                   recursive = 0;
+  int                   closed    = 0;
+  uint64_t              seek_to   = 0;       // pread offset
+  int64_t               offset    = 0;       // offset into 'blocks' of data to write
+  int64_t               writer_offset   = 0; // offset of the writer for reading from a writer
+  int64_t               length          = 0; // length of data available to write
+  int64_t               doc_pos         = 0; // read position in 'buf'
+  uint64_t              write_pos       = 0; // length written
+  uint64_t              total_len       = 0; // total length written and available to write
+  uint64_t              doc_len         = 0; // total_length (of the selected alternate if there are any)
+  uint64_t              update_len      = 0;
+  int                   fragment        = 0;
+  int                   scan_msec_delay = 0;
+  CacheVC              *write_vc        = nullptr;
+  std::string_view      hostname;
+  int                   header_to_write_len = 0;
+  void                 *header_to_write     = nullptr;
+  short                 writer_lock_retry   = 0;
   union {
     uint32_t flags = 0;
     struct {
-      unsigned int use_first_key            : 1;
-      unsigned int overwrite                : 1; // overwrite first_key Dir if it exists
-      unsigned int close_complete           : 1; // WRITE_COMPLETE is final
-      unsigned int sync                     : 1; // write to be committed to durable storage before WRITE_COMPLETE
-      unsigned int evacuator                : 1;
-      unsigned int single_fragment          : 1;
-      unsigned int evac_vector              : 1;
-      unsigned int lookup                   : 1;
-      unsigned int update                   : 1;
-      unsigned int remove                   : 1;
-      unsigned int remove_aborted_writers   : 1;
-      unsigned int unused_open_read_timeout : 1; // UNUSED, reserved for bitfield layout
-      unsigned int data_done                : 1;
-      unsigned int read_from_writer_called  : 1;
-      unsigned int rewrite_resident_alt     : 1;
-      unsigned int readers                  : 1;
-      unsigned int doc_from_ram_cache       : 1;
-      unsigned int hit_evacuate             : 1;
-      unsigned int compressed_in_ram        : 1; // compressed state in ram cache
-      unsigned int allow_empty_doc          : 1; // used for cache empty http document
+      unsigned int use_first_key           : 1;
+      unsigned int overwrite               : 1; // overwrite first_key Dir if it exists
+      unsigned int close_complete          : 1; // WRITE_COMPLETE is final
+      unsigned int sync                    : 1; // write to be committed to durable storage before WRITE_COMPLETE
+      unsigned int evacuator               : 1;
+      unsigned int single_fragment         : 1;
+      unsigned int evac_vector             : 1;
+      unsigned int lookup                  : 1;
+      unsigned int update                  : 1;
+      unsigned int remove                  : 1;
+      unsigned int remove_aborted_writers  : 1;
+      unsigned int allow_multiple_writers  : 1; // join others writing the object
+      unsigned int data_done               : 1;
+      unsigned int read_from_writer_called : 1;
+      unsigned int rewrite_resident_alt    : 1;
+      unsigned int readers                 : 1;
+      unsigned int doc_from_ram_cache      : 1;
+      unsigned int hit_evacuate            : 1;
+      unsigned int compressed_in_ram       : 1; // compressed state in ram cache
+      unsigned int allow_empty_doc         : 1; // used for cache empty document
     } f;
   };
   // BTF optimization used to skip reading stuff in cache partition that doesn't contain any

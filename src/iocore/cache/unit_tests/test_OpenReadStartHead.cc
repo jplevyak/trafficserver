@@ -35,6 +35,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -315,11 +316,11 @@ make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::funct
   Doc              *doc  = init_doc(data, first_key, object_key, hlen);
   REQUIRE(info.marshal(doc->hdr(), hlen) == hlen);
   info.destroy();
-  REQUIRE(CacheVC::unmarshal_http_info(doc, data));
+  REQUIRE(CacheVC::unmarshal_alternates(doc, data));
   return data;
 }
 
-/** An HTTP doc whose header block is all zeros, so CacheHTTPInfoVector::get_handles() finds no alternate.
+/** An HTTP doc whose header block is all zeros, so CacheAlternateVector::attach() finds no alternate.
 
     The block is exactly one alternate long. get_handles() only walks a block longer than that, and a longer zero block trips
     its ink_assert on the first alternate in a debug build, so this is the longest bad block that fails without asserting.
@@ -338,7 +339,7 @@ make_zero_vector_doc(CacheKey const &first_key)
 Ptr<IOBufferData>
 make_missing_bodies_doc(CacheKey const &first_key)
 {
-  CacheHTTPInfoVector alternates;
+  CacheAlternateVector alternates;
   for (int i = 0; i < 2; ++i) {
     CacheKey object_key;
     rand_CacheKey(&object_key);
@@ -347,7 +348,8 @@ make_missing_bodies_doc(CacheKey const &first_key)
     build_hdrs(info, TEST_URL);
     info.object_key_set(object_key);
     info.object_size_set(BODY_LEN);
-    alternates.insert(&info);
+    CacheAlternate const alternate = http_alternate(info);
+    alternates.insert(&alternate);
   }
 
   CacheKey doc_key;
@@ -359,7 +361,7 @@ make_missing_bodies_doc(CacheKey const &first_key)
   doc->len       = sizeof(Doc) + hlen;
   doc->total_len = 0;
   REQUIRE(alternates.marshal(doc->hdr(), hlen) == hlen);
-  REQUIRE(CacheVC::unmarshal_http_info(doc, data));
+  REQUIRE(CacheVC::unmarshal_alternates(doc, data));
   return data;
 }
 
@@ -537,6 +539,12 @@ private:
     return _readers.back().get();
   }
 
+  HttpReadPolicy *
+  new_policy(HTTPHdr *request)
+  {
+    return &_policies.emplace_back(request, &_params);
+  }
+
   /** A CacheVC in the state Cache::open_read leaves for a hit whose first fragment has just been read: the entry from the
       probe, the read buffer, a completed AIO, and the Read gauges counted. */
   CacheVC *
@@ -548,11 +556,10 @@ private:
     vc->vio.op                                 = VIO::READ;
     vc->op_type                                = READ;
     vc->frag_type                              = CACHE_FRAG_TYPE_HTTP;
-    vc->request.copy_shallow(request ? request : _request.request_get());
-    vc->params         = &_params;
-    vc->dir            = entry.dir;
-    vc->first_dir      = entry.dir;
-    vc->last_collision = entry.last_collision;
+    vc->policy                                 = new_policy(request ? request : _request.request_get());
+    vc->dir                                    = entry.dir;
+    vc->first_dir                              = entry.dir;
+    vc->last_collision                         = entry.last_collision;
     ts::Metrics::Gauge::increment(cache_rsb.status[READ].active);
     ts::Metrics::Gauge::increment(_stripe->cache_vol->vol_rsb.status[READ].active);
     vc->buf                 = data;
@@ -608,6 +615,7 @@ private:
   HTTPInfo                             _request;
   HTTPInfo                             _variant_request; ///< _request with the field vary_on_two_lines adds
   MockHttpConfigAccessor               _params;
+  std::deque<HttpReadPolicy>           _policies; ///< One for each read, kept until every read is done.
   std::vector<Step>                    _steps;
   std::size_t                          _next       = 0;
   int                                  _polls      = 0;
@@ -919,7 +927,7 @@ OpenReadStartHeadTest::add_cases()
         *baseline        = read_gauges(stripe);
         *reader          = new_reader(stripe);
         attempts->push_back(*reader);
-        cacheProcessor.open_read(*reader, &key, _request.request_get(), &_params);
+        cacheProcessor.open_read(*reader, &key, new_policy(_request.request_get()));
         // A busy stripe sends open_read down its retry path, which is part 6b; try again for the try-lock miss.
         return (*reader)->calls == 1 || attempts->size() == 50;
       },
@@ -950,7 +958,7 @@ OpenReadStartHeadTest::add_cases()
       REQUIRE((*holder)->held());
       *baseline      = read_gauges(stripe);
       *reader        = new_reader(stripe);
-      Action *action = cacheProcessor.open_read(*reader, &key, _request.request_get(), &_params);
+      Action *action = cacheProcessor.open_read(*reader, &key, new_policy(_request.request_get()));
       EXPECT(action != ACTION_RESULT_DONE);
       EXPECT((*reader)->calls == 0);
       EXPECT(read_gauges(stripe) == plus(*baseline, 1));
@@ -992,7 +1000,7 @@ OpenReadStartHeadTest::add_cases()
       StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
       *baseline        = read_gauges(stripe);
       *reader          = new_reader(stripe, -1);
-      cacheProcessor.open_read(*reader, key.get(), _request.request_get(), &_params);
+      cacheProcessor.open_read(*reader, key.get(), new_policy(_request.request_get()));
     });
     wait_for([=] { return (*reader)->calls > 0; }, "the read to open");
     wait_for([=] { return read_gauges((*reader)->stripe) == *baseline; }, "the gauges to return to the baseline");
@@ -1202,7 +1210,7 @@ OpenReadStartHeadTest::add_cases()
         StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
         *hits            = ts::Metrics::Counter::load(cache_rsb.ram_cache_hits);
         *reader          = new_reader(stripe, -1);
-        cacheProcessor.open_read(*reader, key.get(), _request.request_get(), &_params);
+        cacheProcessor.open_read(*reader, key.get(), new_policy(_request.request_get()));
         return false;
       },
       "a read served from the RAM cache");

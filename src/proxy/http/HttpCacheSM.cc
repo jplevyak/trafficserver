@@ -351,11 +351,12 @@ HttpCacheSM::do_cache_open_read(const HttpCacheKey &key)
   // Initialising read-while-write-inprogress flag
   this->readwhilewrite_inprogress = false;
 
+  read_policy.reset(this->read_request_hdr, &http_params);
   if (master_sm && master_sm->t_state.cache_info.volume_host_rec) {
-    action_handle = cacheProcessor.open_read(this, &key, this->read_request_hdr, &http_params, CACHE_FRAG_TYPE_HTTP,
-                                             master_sm->t_state.cache_info.volume_host_rec);
+    action_handle =
+      cacheProcessor.open_read(this, &key, &read_policy, CACHE_FRAG_TYPE_HTTP, master_sm->t_state.cache_info.volume_host_rec);
   } else {
-    action_handle = cacheProcessor.open_read(this, &key, this->read_request_hdr, &http_params);
+    action_handle = cacheProcessor.open_read(this, &key, &read_policy);
   }
 
   if (action_handle != ACTION_RESULT_DONE) {
@@ -450,14 +451,15 @@ HttpCacheSM::open_write(const HttpCacheKey *key, URL *url, HTTPHdr *request, Cac
     return ACTION_RESULT_DONE;
   }
 
-  CacheHTTPInfo *info          = allow_multiple ? reinterpret_cast<CacheHTTPInfo *>(CACHE_ALLOW_MULTIPLE_WRITES) : old_info;
-  Action        *action_handle = nullptr;
+  CacheAlternateWrite const write         = allow_multiple || old_info == nullptr ? CacheAlternateWrite::add(allow_multiple) :
+                                                                                    CacheAlternateWrite::update(http_alternate(*old_info));
+  Action                   *action_handle = nullptr;
 
   if (master_sm->t_state.cache_info.volume_host_rec) {
-    action_handle =
-      cacheProcessor.open_write(this, key, info, pin_in_cache, CACHE_FRAG_TYPE_HTTP, master_sm->t_state.cache_info.volume_host_rec);
+    action_handle = cacheProcessor.open_write(this, key, write, pin_in_cache, CACHE_FRAG_TYPE_HTTP,
+                                              master_sm->t_state.cache_info.volume_host_rec);
   } else {
-    action_handle = cacheProcessor.open_write(this, key, info, pin_in_cache);
+    action_handle = cacheProcessor.open_write(this, key, write, pin_in_cache);
   }
 
   if (action_handle != ACTION_RESULT_DONE) {

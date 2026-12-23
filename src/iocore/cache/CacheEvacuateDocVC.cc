@@ -29,7 +29,7 @@
 // inkcache
 #include "iocore/cache/CacheDefs.h"
 #include "P_CacheDoc.h"
-#include "P_CacheHttp.h"
+#include "P_CacheAlternateVector.h"
 #include "P_CacheInternal.h"
 #include "StripeSM.h"
 #include "CacheEvacuateDocVC.h"
@@ -141,8 +141,8 @@ CacheEvacuateDocVC::evacuateReadHead(int /* event ATS_UNUSED */, Event * /* e AT
   // The evacuator vc shares the lock with the volition mutex
   ink_assert(this->stripe->mutex->thread_holding == this_ethread());
   cancel_trigger();
-  Doc           *doc           = reinterpret_cast<Doc *>(this->buf->data());
-  CacheHTTPInfo *alternate_tmp = nullptr;
+  Doc            *doc           = reinterpret_cast<Doc *>(this->buf->data());
+  CacheAlternate *alternate_tmp = nullptr;
   if (!io.ok()) {
     goto Ldone;
   }
@@ -155,9 +155,9 @@ CacheEvacuateDocVC::evacuateReadHead(int /* event ATS_UNUSED */, Event * /* e AT
     goto Lcollision;
   }
   alternate_tmp = nullptr;
-  if (doc->doc_type == CACHE_FRAG_TYPE_HTTP && doc->hlen) {
-    // its an http document
-    if (this->load_http_info(&vector, doc) != doc->hlen) {
+  if (has_alternates(doc->doc_type) && doc->hlen) {
+    // it has alternates
+    if (this->load_alternates(&vector, doc) != doc->hlen) {
       Note("bad vector detected during evacuation");
       goto Ldone;
     }
@@ -166,7 +166,7 @@ CacheEvacuateDocVC::evacuateReadHead(int /* event ATS_UNUSED */, Event * /* e AT
       goto Ldone;
     }
     alternate_tmp = vector.get(alternate_index);
-    doc_len       = alternate_tmp->object_size_get();
+    doc_len       = alternate_tmp->object_size();
     Dbg(dbg_ctl_cache_evac, "evacuateReadHead http earliest %X first: %X len: %" PRId64, earliest_key.slice32(0),
         this->first_key.slice32(0), doc_len);
   } else {
