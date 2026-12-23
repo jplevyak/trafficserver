@@ -42,6 +42,7 @@
 #include "iocore/eventsystem/Freer.h"
 #include "tscore/Diags.h"
 #include "tscore/Filenames.h"
+#include "tscore/InkErrno.h"
 #include "tscore/ink_assert.h"
 #include "tscore/ink_atomic.h"
 #include "tscore/ink_memory.h"
@@ -408,65 +409,120 @@ CacheProcessor::dir_check(bool /* afix ATS_UNUSED */)
   return 0;
 }
 
+/// The store for a fragment type, or nullptr if it cannot be used now.
+static CacheStore *
+ready_store(CacheFragType frag_type)
+{
+  CacheStore *store = cache_stores[frag_type] ? cache_stores[frag_type] : caches[frag_type];
+  return store && store->is_ready(frag_type) ? store : nullptr;
+}
+
+void
+CacheProcessor::set_store(CacheFragType frag_type, CacheStore *store)
+{
+  cache_stores[frag_type] = store;
+}
+
+static Action *
+do_lookup(Continuation *cont, CacheStore::Object const &object)
+{
+  if (CacheStore *store = ready_store(object.frag_type); store) {
+    return store->lookup(cont, object);
+  }
+  cont->handleEvent(CACHE_EVENT_LOOKUP_FAILED, nullptr);
+  return ACTION_RESULT_DONE;
+}
+
+static Action *
+do_open_read(Continuation *cont, CacheStore::Object const &object, CacheReadPolicy *policy)
+{
+  if (CacheStore *store = ready_store(object.frag_type); store) {
+    return store->open_read(cont, object, policy);
+  }
+  cont->handleEvent(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NOT_READY));
+  return ACTION_RESULT_DONE;
+}
+
+static Action *
+do_remove(Continuation *cont, CacheStore::Object const &object)
+{
+  if (CacheStore *store = ready_store(object.frag_type); store) {
+    return store->remove(cont, object);
+  }
+  if (cont) {
+    cont->handleEvent(CACHE_EVENT_REMOVE_FAILED, nullptr);
+  }
+  return ACTION_RESULT_DONE;
+}
+
 Action *
 CacheProcessor::lookup(Continuation *cont, const CacheKey *key, CacheFragType frag_type, std::string_view hostname)
 {
-  return caches[frag_type]->lookup(cont, key, frag_type, hostname);
+  return do_lookup(cont, {*key, frag_type, hostname});
 }
 
 Action *
 CacheProcessor::open_read(Continuation *cont, const CacheKey *key, CacheFragType frag_type, std::string_view hostname)
 {
-  return caches[frag_type]->open_read(cont, key, frag_type, hostname);
+  return do_open_read(cont, {*key, frag_type, hostname}, nullptr);
 }
 
 Action *
 CacheProcessor::open_write(Continuation *cont, CacheKey *key, CacheFragType frag_type, int expected_size ATS_UNUSED, int options,
                            time_t pin_in_cache, std::string_view hostname)
 {
-  return caches[frag_type]->open_write(cont, key, frag_type, options, pin_in_cache, hostname);
+  if (CacheStore *store = ready_store(frag_type); store) {
+    return store->open_write(cont, {*key, frag_type, hostname}, options, pin_in_cache);
+  }
+  cont->handleEvent(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-ECACHE_NOT_READY));
+  return ACTION_RESULT_DONE;
 }
 
 Action *
 CacheProcessor::remove(Continuation *cont, const CacheKey *key, CacheFragType frag_type, std::string_view hostname)
 {
   Dbg(dbg_ctl_cache_remove, "[CacheProcessor::remove] Issuing cache delete for %u", cache_hash(*key));
-  return caches[frag_type]->remove(cont, key, frag_type, hostname);
+  return do_remove(cont, {*key, frag_type, hostname});
 }
 
 Action *
 CacheProcessor::scan(Continuation *cont, std::string_view hostname, int KB_per_second)
 {
-  return caches[CACHE_FRAG_TYPE_HTTP]->scan(cont, hostname, KB_per_second);
+  if (CacheStore *store = ready_store(CACHE_FRAG_TYPE_HTTP); store) {
+    return store->scan(cont, hostname, KB_per_second);
+  }
+  cont->handleEvent(CACHE_EVENT_SCAN_FAILED, nullptr);
+  return ACTION_RESULT_DONE;
 }
 
 Action *
 CacheProcessor::lookup(Continuation *cont, const HttpCacheKey *key, CacheFragType frag_type)
 {
-  return lookup(cont, &key->hash, frag_type, key->hostname);
+  return do_lookup(cont, {key->hash, frag_type, key->hostname});
 }
 
 Action *
 CacheProcessor::open_read(Continuation *cont, const HttpCacheKey *key, CacheReadPolicy *policy, CacheFragType frag_type,
                           const CacheHostRecord *volume_host_rec)
 {
-  return caches[frag_type]->open_read(cont, &key->hash, policy, frag_type, key->hostname, volume_host_rec);
+  return do_open_read(cont, {key->hash, frag_type, key->hostname, volume_host_rec}, policy);
 }
 
 Action *
 CacheProcessor::open_write(Continuation *cont, const HttpCacheKey *key, CacheAlternateWrite const &write, time_t pin_in_cache,
                            CacheFragType frag_type, const CacheHostRecord *volume_host_rec)
 {
-  return caches[frag_type]->open_write(cont, &key->hash, write, pin_in_cache, frag_type, key->hostname, volume_host_rec);
+  if (CacheStore *store = ready_store(frag_type); store) {
+    return store->open_write(cont, {key->hash, frag_type, key->hostname, volume_host_rec}, write, pin_in_cache);
+  }
+  cont->handleEvent(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-ECACHE_NOT_READY));
+  return ACTION_RESULT_DONE;
 }
 
-//----------------------------------------------------------------------------
-// Note: this should not be called from the cluster processor, or bad
-// recursion could occur. This is merely a convenience wrapper.
 Action *
 CacheProcessor::remove(Continuation *cont, const HttpCacheKey *key, CacheFragType frag_type)
 {
-  return caches[frag_type]->remove(cont, &key->hash, frag_type, key->hostname);
+  return do_remove(cont, {key->hash, frag_type, key->hostname});
 }
 
 /** Set the state of a disk programmatically.

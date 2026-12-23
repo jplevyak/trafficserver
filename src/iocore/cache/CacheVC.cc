@@ -875,8 +875,8 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
         ink_assert(hostinfo_copied);
         SET_HANDLER(&CacheVC::scanRemoveDone);
         // force remove even if there is a writer
-        cacheProcessor.remove(this, &doc->first_key, static_cast<CacheFragType>(doc->doc_type),
-                              std::string_view{hname, static_cast<std::string_view::size_type>(hlen)});
+        theCache->remove(this, &doc->first_key, static_cast<CacheFragType>(doc->doc_type),
+                         std::string_view{hname, static_cast<std::string_view::size_type>(hlen)});
         return EVENT_CONT;
       } else {
         offset            = reinterpret_cast<char *>(doc) - buf->data();

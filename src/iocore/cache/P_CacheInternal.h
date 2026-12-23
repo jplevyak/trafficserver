@@ -514,7 +514,8 @@ struct CacheHostRecord;
 class StripeSM;
 class CacheHostTable;
 
-struct Cache {
+/// The disk cache.
+struct Cache : public CacheStore {
   int            cache_read_done       = 0;
   int            total_good_nvol       = 0;
   int            total_nvol            = 0;
@@ -535,14 +536,22 @@ struct Cache {
                      std::string_view hostname = std::string_view{}) const;
   Action *remove(Continuation *cont, const CacheKey *key, CacheFragType type = CACHE_FRAG_TYPE_HTTP,
                  std::string_view hostname = std::string_view{}) const;
-  Action *scan(Continuation *cont, std::string_view hostname = std::string_view{}, int KB_per_second = 2500) const;
 
   Action *open_read(Continuation *cont, const CacheKey *key, CacheReadPolicy *policy, CacheFragType type,
                     std::string_view hostname = std::string_view{}, const CacheHostRecord *volume_host_rec = nullptr) const;
   Action *open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite const &write, time_t pin_in_cache = 0,
                      CacheFragType type = CACHE_FRAG_TYPE_HTTP, std::string_view hostname = std::string_view{},
                      const CacheHostRecord *volume_host_rec = nullptr) const;
-  void    vol_initialized(bool result);
+
+  bool    is_ready(CacheFragType frag_type) const override;
+  Action *lookup(Continuation *cont, Object const &object) override;
+  Action *open_read(Continuation *cont, Object const &object, CacheReadPolicy *policy) override;
+  Action *open_write(Continuation *cont, Object const &object, int options, time_t pin_in_cache) override;
+  Action *open_write(Continuation *cont, Object const &object, CacheAlternateWrite const &write, time_t pin_in_cache) override;
+  Action *remove(Continuation *cont, Object const &object) override;
+  Action *scan(Continuation *cont, std::string_view hostname, int KB_per_second) override;
+
+  void vol_initialized(bool result);
 
   int open_done();
 
@@ -553,6 +562,8 @@ struct Cache {
 
 extern Cache *theCache;
 extern Cache *caches[NUM_CACHE_FRAG_TYPES];
+
+extern CacheStore *cache_stores[NUM_CACHE_FRAG_TYPES]; ///< The stores used in place of the disk cache.
 
 extern CacheAlternateCodec const *cache_alternate_codecs[NUM_CACHE_FRAG_TYPES];
 

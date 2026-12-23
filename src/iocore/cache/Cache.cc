@@ -92,6 +92,7 @@ std::vector<std::unique_ptr<CacheDisk>>   gdisks;
 int                                       gndisks                                      = 0;
 Cache                                    *caches[NUM_CACHE_FRAG_TYPES]                 = {nullptr};
 CacheAlternateCodec const                *cache_alternate_codecs[NUM_CACHE_FRAG_TYPES] = {nullptr};
+CacheStore                               *cache_stores[NUM_CACHE_FRAG_TYPES]           = {nullptr};
 Store                                     theCacheStore;
 StripeSM                                **gstripes  = nullptr;
 std::atomic<int>                          gnstripes = 0;
@@ -324,6 +325,45 @@ Cache::close()
   return -1;
 }
 
+bool
+Cache::is_ready(CacheFragType frag_type) const
+{
+  return CacheProcessor::IsCacheReady(frag_type);
+}
+
+Action *
+Cache::lookup(Continuation *cont, Object const &object)
+{
+  return lookup(cont, &object.key, object.frag_type, object.hostname);
+}
+
+Action *
+Cache::open_read(Continuation *cont, Object const &object, CacheReadPolicy *policy)
+{
+  if (!policy) {
+    return open_read(cont, &object.key, object.frag_type, object.hostname);
+  }
+  return open_read(cont, &object.key, policy, object.frag_type, object.hostname, object.volume_rec);
+}
+
+Action *
+Cache::open_write(Continuation *cont, Object const &object, int options, time_t pin_in_cache)
+{
+  return open_write(cont, &object.key, object.frag_type, options, pin_in_cache, object.hostname);
+}
+
+Action *
+Cache::open_write(Continuation *cont, Object const &object, CacheAlternateWrite const &write, time_t pin_in_cache)
+{
+  return open_write(cont, &object.key, write, pin_in_cache, object.frag_type, object.hostname, object.volume_rec);
+}
+
+Action *
+Cache::remove(Continuation *cont, Object const &object)
+{
+  return remove(cont, &object.key, object.frag_type, object.hostname);
+}
+
 Action *
 Cache::lookup(Continuation *cont, const CacheKey *key, CacheFragType type, std::string_view hostname) const
 {
@@ -534,7 +574,7 @@ Cache::remove(Continuation *cont, const CacheKey *key, CacheFragType type, std::
 }
 
 Action *
-Cache::scan(Continuation *cont, std::string_view hostname, int KB_per_second) const
+Cache::scan(Continuation *cont, std::string_view hostname, int KB_per_second)
 {
   Dbg(dbg_ctl_cache_scan_truss, "inside scan");
   if (!CacheProcessor::IsCacheReady(CACHE_FRAG_TYPE_HTTP)) {

@@ -27,6 +27,7 @@
 #include "iocore/cache/CacheDefs.h"
 #include "iocore/cache/CacheAlternate.h"
 #include "iocore/cache/CacheReadPolicy.h"
+#include "iocore/cache/CacheStore.h"
 
 static constexpr ts::ModuleVersion CACHE_MODULE_VERSION(1, 0);
 
@@ -76,31 +77,6 @@ class CacheEvacuateDocVC;
 struct CacheDisk;
 struct CacheHostRecord;
 
-/// How a write changes the alternates of an object.
-struct CacheAlternateWrite {
-  enum class Mode {
-    ADD,            ///< Add an alternate. Fail if the object is being written.
-    ADD_CONCURRENT, ///< Add an alternate, even while others are writing theirs.
-    UPDATE,         ///< Replace an alternate, or its metadata only if no body is written, or remove it if neither is set.
-  };
-
-  Mode     mode = Mode::ADD;
-  CacheKey update_key;      ///< The key of the alternate to update.
-  int64_t  update_size = 0; ///< The length of the body of the alternate to update.
-
-  static CacheAlternateWrite
-  add(bool is_concurrent = false)
-  {
-    return {is_concurrent ? Mode::ADD_CONCURRENT : Mode::ADD, {}, 0};
-  }
-
-  static CacheAlternateWrite
-  update(CacheAlternate const &alternate)
-  {
-    return {Mode::UPDATE, alternate.object_key(), alternate.object_size()};
-  }
-};
-
 struct CacheProcessor : public Processor {
   CacheProcessor()
     : min_stripe_version(CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION),
@@ -137,6 +113,16 @@ struct CacheProcessor : public Processor {
       Call this before the cache starts. The codec must outlive the cache.
    */
   void set_alternate_codec(CacheFragType frag_type, CacheAlternateCodec const *codec);
+
+  /** Set where objects of a fragment type are stored, in place of the disk cache.
+
+      Call this before there are any operations on the type. The disk cache still starts if it is configured, and
+      IsCacheEnabled() and IsCacheReady() are still about it.
+
+      @param[in] frag_type The type of the objects.
+      @param[in] store The store, which must outlive its use, or @c nullptr for the disk cache.
+   */
+  void set_store(CacheFragType frag_type, CacheStore *store);
 
   /** Mark physical disk/device/file as offline.
       All stripes for this device are disabled.
