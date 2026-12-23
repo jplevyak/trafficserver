@@ -19,19 +19,18 @@ add_library(
   inkcache
   STATIC
     AggregateWriteBuffer.cc
+    CacheAlternateVector.cc
     Cache.cc
     CacheDir.cc
     CacheDisk.cc
     CacheDoc.cc
     CacheEvacuateDocVC.cc
     CacheHosting.cc
-    CacheHttp.cc
     CacheProcessor.cc
     CacheRead.cc
     CacheShm.cc
     CacheVC.cc
     CacheWrite.cc
-    HttpTransactCache.cc
     PreservationTable.cc
     RamCacheCLFUS.cc
     RamCacheLRU.cc
@@ -47,8 +46,8 @@ target_include_directories(inkcache PRIVATE ${CMAKE_SOURCE_DIR}/lib)
 
 target_link_libraries(
   inkcache
-  PUBLIC ts::aio ts::hdrs ts::inkevent ts::tscore
-  PRIVATE ts::config ts::tsapibackend fastlz ZLIB::ZLIB
+  PUBLIC ts::aio ts::inkevent ts::tscore
+  PRIVATE ts::config ts::configmanager fastlz ZLIB::ZLIB
 )
 
 if(HAVE_LZMA_H)
@@ -67,7 +66,7 @@ if(BUILD_TESTING)
   # Unit Tests with unit_tests/main.cc
   macro(add_cache_test name)
     add_executable(${name} unit_tests/main.cc unit_tests/stub.cc unit_tests/CacheTestHandler.cc ${ARGN})
-    target_link_libraries(${name} PRIVATE ts::inkcache Catch2::Catch2WithMain)
+    target_link_libraries(${name} PRIVATE ts::httpcache ts::inkcache Catch2::Catch2WithMain)
     add_catch2_test(NAME test_cache_${name} COMMAND $<TARGET_FILE:${name}>)
   endmacro()
 

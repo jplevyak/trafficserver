@@ -92,8 +92,8 @@ public:
   void
   check_fragment_table(CacheTestBase *base)
   {
-    REQUIRE(base->vc->alternate.get_frag_table() != nullptr);
-    REQUIRE(base->vc->alternate.get_frag_offset_count() != 0);
+    REQUIRE(base->vc->alternate.frag_offsets() != nullptr);
+    REQUIRE(base->vc->alternate.frag_offset_count() != 0);
   }
 };
 
@@ -140,7 +140,7 @@ public:
       break;
     case CACHE_EVENT_OPEN_READ:
       base->do_io_read();
-      wt->old_info.copy(static_cast<HTTPInfo *>(&base->vc->alternate));
+      wt->old_info.copy(http_info(&base->vc->alternate));
       break;
     case VC_EVENT_READ_READY:
       base->reenable();

@@ -65,6 +65,42 @@ HttpCacheSM::HttpConfigAccessorImpl::get_read_while_writer() const
   return 0;
 }
 
+int
+HttpReadPolicy::select(std::span<CacheAlternate const> /* alternates ATS_UNUSED */)
+{
+  return -1;
+}
+
+bool
+HttpReadPolicy::can_select_block() const
+{
+  return false;
+}
+
+bool
+HttpReadPolicy::is_read_while_writer_enabled() const
+{
+  return false;
+}
+
+int
+HttpReadPolicy::read_while_writer_max_retries() const
+{
+  return 0;
+}
+
+int
+HttpReadPolicy::read_while_writer_retry_delay() const
+{
+  return 0;
+}
+
+std::string
+HttpReadPolicy::describe() const
+{
+  return {};
+}
+
 PostDataBuffers::~PostDataBuffers() {}
 
 HttpTunnel::HttpTunnel() {}

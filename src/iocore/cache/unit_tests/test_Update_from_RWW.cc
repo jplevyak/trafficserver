@@ -156,7 +156,7 @@ public:
     case Step::READ_OLD:
       REQUIRE(event == CACHE_EVENT_OPEN_READ);
       _old_info.create();
-      _old_info.copy(&base->vc->alternate);
+      _old_info.copy(http_info(&base->vc->alternate));
       _close(_rt);
       _start_replacement();
       break;
@@ -170,7 +170,7 @@ public:
     case Step::UPDATE:
       REQUIRE(event == CACHE_EVENT_OPEN_WRITE);
       static_cast<CacheWriteTest *>(_wt)->info.response_get()->value_set(REVALIDATED_FIELD, "1"sv);
-      _wt->vc->set_http_info(&static_cast<CacheWriteTest *>(_wt)->info);
+      cache_set_http_info(_wt->vc, &static_cast<CacheWriteTest *>(_wt)->info);
       _finish_writer();
       break;
     case Step::VERIFY:
@@ -281,8 +281,8 @@ private:
       return; // The open has found the writer and is not finished.
     }
     REQUIRE(event == CACHE_EVENT_OPEN_READ);
-    CHECK(_rt->vc->alternate.object_key_get() == _wt->vc->earliest_key);
-    _attached_info.copy(&_rt->vc->alternate);
+    CHECK(_rt->vc->alternate.object_key() == _wt->vc->earliest_key);
+    _attached_info.copy(http_info(&_rt->vc->alternate));
     _close(_rt);
     _is_attached = true;
     if (_test.is_write_completed) {
@@ -297,7 +297,7 @@ private:
   {
     switch (event) {
     case CACHE_EVENT_OPEN_READ: {
-      CacheHTTPInfo &stored = _rt->vc->alternate;
+      HTTPInfo &stored = *http_info(&_rt->vc->alternate);
       CHECK(_rt->vc->vector.count() == 1);
       CHECK(stored.object_size_get() == _test.expected_body);
       CHECK((stored.response_get()->field_find(REVALIDATED_FIELD) != nullptr) == _test.has_updated_headers);

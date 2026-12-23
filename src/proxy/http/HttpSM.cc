@@ -41,7 +41,7 @@
 #include "proxy/http/HttpDebugNames.h"
 #include "proxy/http/HttpSessionManager.h"
 #include "proxy/http/HttpVCTable.h"
-#include "../../iocore/cache/P_CacheInternal.h"
+#include "proxy/http/HttpCache.h"
 #include "../../iocore/net/P_Net.h"
 #include "../../iocore/net/P_UnixNet.h"
 #include "../../iocore/net/P_UnixNetVConnection.h"
@@ -983,14 +983,14 @@ HttpSM::fold_request_body_digest(HttpCacheKey *key)
 void
 HttpSM::generate_cache_key(HttpCacheKey *key, URL *url)
 {
-  Cache::generate_key(key, url, t_state.txn_conf->cache_ignore_query, t_state.txn_conf->cache_generation_number);
+  http_cache_generate_key(key, url, t_state.txn_conf->cache_ignore_query, t_state.txn_conf->cache_generation_number);
   fold_request_body_digest(key);
 }
 
 void
 HttpSM::generate_cache_key92(HttpCacheKey *key, URL *url)
 {
-  Cache::generate_key92(key, url, t_state.txn_conf->cache_ignore_query, t_state.txn_conf->cache_generation_number);
+  http_cache_generate_key92(key, url, t_state.txn_conf->cache_ignore_query, t_state.txn_conf->cache_generation_number);
   fold_request_body_digest(key);
 }
 
@@ -2834,7 +2834,7 @@ HttpSM::state_cache_open_write(int event, void *data)
     }
     // The write vector was locked and the cache_sm retried
     // and got the read vector again.
-    cache_sm.cache_read_vc->get_http_info(&t_state.cache_info.object_read);
+    t_state.cache_info.object_read = cache_http_info(cache_sm.cache_read_vc);
     // ToDo: Should support other levels of cache hits here, but the cache does not support it (yet)
     if (cache_sm.cache_read_vc->is_ram_cache_hit()) {
       t_state.cache_info.hit_miss_code = SQUID_HIT_RAM;
@@ -2899,7 +2899,7 @@ HttpSM::state_cache_open_read(int event, void *data)
     ink_assert(cache_sm.cache_read_vc != nullptr);
     t_state.source = HttpTransact::Source_t::CACHE;
 
-    cache_sm.cache_read_vc->get_http_info(&t_state.cache_info.object_read);
+    t_state.cache_info.object_read = cache_http_info(cache_sm.cache_read_vc);
     // ToDo: Should support other levels of cache hits here, but the cache does not support it (yet)
     if (cache_sm.cache_read_vc->is_ram_cache_hit()) {
       t_state.cache_info.hit_miss_code = SQUID_HIT_RAM;
@@ -7401,7 +7401,7 @@ HttpSM::issue_cache_update()
     t_state.cache_info.object_store.response_received_time_set(t_state.response_received_time);
     ink_assert(t_state.cache_info.object_store.request_sent_time_get() > 0);
     ink_assert(t_state.cache_info.object_store.response_received_time_get() > 0);
-    cache_sm.cache_write_vc->set_http_info(&t_state.cache_info.object_store);
+    cache_set_http_info(cache_sm.cache_write_vc, &t_state.cache_info.object_store);
     t_state.cache_info.object_store.clear();
   }
   // Now close the write which commits the update
@@ -7741,7 +7741,7 @@ HttpSM::setup_cache_write_transfer(HttpCacheSM *c_sm, VConnection *source_vc, HT
   store_info->request_sent_time_set(t_state.request_sent_time);
   store_info->response_received_time_set(t_state.response_received_time);
 
-  c_sm->cache_write_vc->set_http_info(store_info);
+  cache_set_http_info(c_sm->cache_write_vc, store_info);
   store_info->clear();
 
   tunnel.add_consumer(c_sm->cache_write_vc, source_vc, &HttpSM::tunnel_handler_cache_write, HttpTunnelType_t::CACHE_WRITE, name,
