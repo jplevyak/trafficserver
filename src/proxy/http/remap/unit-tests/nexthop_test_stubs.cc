@@ -60,7 +60,7 @@ HttpCacheAction::cancel(Continuation * /* c ATS_UNUSED */)
 }
 
 int8_t
-HttpCacheSM::HttpConfigAccessorImpl::get_read_while_writer() const
+HttpCacheSM::ReadPolicy::read_while_writer_mode() const
 {
   return 0;
 }
@@ -75,24 +75,6 @@ bool
 HttpReadPolicy::can_select_block() const
 {
   return false;
-}
-
-bool
-HttpReadPolicy::is_read_while_writer_enabled() const
-{
-  return false;
-}
-
-int
-HttpReadPolicy::read_while_writer_max_retries() const
-{
-  return 0;
-}
-
-int
-HttpReadPolicy::read_while_writer_retry_delay() const
-{
-  return 0;
 }
 
 std::string

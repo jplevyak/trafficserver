@@ -62,7 +62,10 @@ void http_cache_generate_key(HttpCacheKey *key, URL *url, bool ignore_query = fa
 /// Get the key ATS 9.2 stored the object for @a url with. See @c proxy.config.http.cache.try_compat_key_read.
 void http_cache_generate_key92(HttpCacheKey *key, URL *url, bool ignore_query = false, cache_generation_t generation = -1);
 
-/// Reads the alternate that best matches a client request.
+/** Reads the alternate that best matches a client request.
+
+    How to read an object while it is written does not depend on the request, so that is left to the derived class.
+ */
 class HttpReadPolicy : public CacheReadPolicy
 {
 public:
@@ -80,9 +83,6 @@ public:
 
   int         select(std::span<CacheAlternate const> alternates) override;
   bool        can_select_block() const override;
-  bool        is_read_while_writer_enabled() const override;
-  int         read_while_writer_max_retries() const override;
-  int         read_while_writer_retry_delay() const override;
   std::string describe() const override;
 
 private:

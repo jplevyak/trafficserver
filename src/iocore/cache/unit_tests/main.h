@@ -246,18 +246,26 @@ public:
   {
     return "";
   }
-  int8_t
-  get_read_while_writer() const override
+};
+
+/// Reads objects while they are written as the global configuration says.
+class MockReadPolicy : public HttpReadPolicy
+{
+public:
+  using HttpReadPolicy::HttpReadPolicy;
+
+  bool
+  is_read_while_writer_enabled() const override
   {
-    return cache_config_read_while_writer;
+    return cache_config_read_while_writer != 0;
   }
   int
-  get_read_while_writer_max_retries() const override
+  read_while_writer_max_retries() const override
   {
     return cache_config_read_while_writer_max_retries;
   }
   int
-  get_read_while_writer_retry_delay() const override
+  read_while_writer_retry_delay() const override
   {
     return cache_read_while_writer_retry_delay;
   }
@@ -301,7 +309,7 @@ private:
   MIOBuffer             *_read_buffer = nullptr;
   IOBufferReader        *_reader      = nullptr;
   MockHttpConfigAccessor params;
-  HttpReadPolicy         policy;
+  MockReadPolicy         policy;
 };
 
 // Does the test use stored cache files, or initialize new files?
