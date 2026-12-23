@@ -116,8 +116,9 @@ struct CacheProcessor : public Processor {
 
   /** Set where objects of a fragment type are stored, in place of the disk cache.
 
-      Call this before there are any operations on the type. The disk cache still starts if it is configured, and
-      IsCacheEnabled() and IsCacheReady() are still about it.
+      Nothing synchronizes this with operations on the type, which read the store from any thread. Call it before the cache
+      starts, or at least before the first operation. The disk cache still starts if it is configured, and IsCacheEnabled()
+      and IsCacheReady() are still about it.
 
       @param[in] frag_type The type of the objects.
       @param[in] store The store, which must outlive its use, or @c nullptr for the disk cache.

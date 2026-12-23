@@ -23,10 +23,13 @@
 
 #include "main.h"
 
+#include "../P_CacheAlternateVector.h"
 #include "../P_CacheDoc.h"
 #include "iocore/cache/CacheDefs.h"
 #include "proxy/hdrs/HdrHeap.h"
 #include "tscore/ink_memory.h"
+
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstring>
 #include <limits>
@@ -398,4 +401,51 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
   }
 
   info.destroy();
+}
+
+namespace
+{
+constexpr int      N_ALTERNATES   = 3;
+constexpr int      NONE_CORRUPT   = -1;                        ///< Every alternate in the block is good.
+constexpr uint32_t ATTACH_FAILURE = static_cast<uint32_t>(-1); ///< What attach() returns for a corrupt alternate.
+
+struct AttachCase {
+  char const *description; ///< What the case exercises.
+  int         corrupt;     ///< The index of the alternate to corrupt, or NONE_CORRUPT.
+  int         count;       ///< How many alternates the vector holds afterwards.
+};
+} // end anonymous namespace
+
+TEST_CASE("attach leaves no alternates behind when one is corrupt", "[cache][unmarshal]")
+{
+  auto const test = GENERATE(values<AttachCase>({
+    {"all good",         NONE_CORRUPT,     N_ALTERNATES},
+    {"first corrupt",    0,                0           },
+    {"a middle corrupt", 1,                0           },
+    {"last corrupt",     N_ALTERNATES - 1, 0           },
+  }));
+  CAPTURE(test.description, test.corrupt);
+
+  HTTPInfo info;
+  info.create();
+  build_hdrs(info, "http://www.example.com/test.html");
+  int const         alt_len = info.marshal_length();
+  int const         hlen    = N_ALTERNATES * alt_len;
+  DocBuffer         doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
+  Ptr<IOBufferData> buf;
+
+  for (int i = 0; i < N_ALTERNATES; ++i) {
+    REQUIRE(info.marshal(doc.doc()->hdr() + i * alt_len, alt_len) == alt_len);
+  }
+  info.destroy();
+  REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+  if (test.corrupt != NONE_CORRUPT) {
+    reinterpret_cast<HTTPCacheAlt *>(doc.doc()->hdr() + test.corrupt * alt_len)->m_magic = CacheAltMagic::DEAD;
+  }
+
+  CacheAlternateVector vector;
+  uint32_t const       used = vector.attach(http_alternate_codec(), doc.doc()->hdr(), hlen);
+
+  CHECK(used == (test.corrupt == NONE_CORRUPT ? static_cast<uint32_t>(hlen) : ATTACH_FAILURE));
+  CHECK(vector.count() == test.count);
 }
