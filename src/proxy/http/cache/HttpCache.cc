@@ -292,24 +292,6 @@ HttpReadPolicy::can_select_block() const
   return HttpTransactCache::has_select_alt_hook();
 }
 
-bool
-HttpReadPolicy::is_read_while_writer_enabled() const
-{
-  return _params->get_read_while_writer() != 0;
-}
-
-int
-HttpReadPolicy::read_while_writer_max_retries() const
-{
-  return _params->get_read_while_writer_max_retries();
-}
-
-int
-HttpReadPolicy::read_while_writer_retry_delay() const
-{
-  return _params->get_read_while_writer_retry_delay();
-}
-
 std::string
 HttpReadPolicy::describe() const
 {
