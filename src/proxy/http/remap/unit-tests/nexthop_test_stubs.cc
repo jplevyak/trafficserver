@@ -60,9 +60,27 @@ HttpCacheAction::cancel(Continuation * /* c ATS_UNUSED */)
 }
 
 int8_t
-HttpCacheSM::HttpConfigAccessorImpl::get_read_while_writer() const
+HttpCacheSM::ReadPolicy::read_while_writer_mode() const
 {
   return 0;
+}
+
+int
+HttpReadPolicy::select(std::span<CacheAlternate const> /* alternates ATS_UNUSED */)
+{
+  return -1;
+}
+
+bool
+HttpReadPolicy::can_select_block() const
+{
+  return false;
+}
+
+std::string
+HttpReadPolicy::describe() const
+{
+  return {};
 }
 
 PostDataBuffers::~PostDataBuffers() {}

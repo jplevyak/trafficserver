@@ -164,7 +164,7 @@ struct CollisionCase {
   bool     corrupt;
 };
 
-// The header block is too short to hold an alternate, so a doc that reaches unmarshal_http_info turns corrupt. The fitting
+// The header block is too short to hold an alternate, so a doc that reaches unmarshal_alternates turns corrupt. The fitting
 // foreign row proves STORE_COLLISION takes a foreign doc that far, so the unfit foreign row staying intact means it stopped
 // before the overrun and was left for the caller's key check.
 constexpr std::array<CollisionCase, 3> collision_cases = {

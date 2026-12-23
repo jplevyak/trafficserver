@@ -23,7 +23,7 @@
 
 #pragma once
 
-#include "P_CacheHttp.h"
+#include "P_CacheAlternateVector.h"
 #include "iocore/cache/CacheDefs.h"
 #include "iocore/eventsystem/Continuation.h"
 #include "iocore/aio/AIO.h"
@@ -202,7 +202,7 @@ struct Dir {
 LINK_FORWARD_DECLARATION(CacheVC, opendir_link) // forward declaration
 struct OpenDirEntry {
   DLL<CacheVC, Link_CacheVC_opendir_link> writers; // list of all the current writers
-  CacheHTTPInfoVector                     vector;  // Vector for the http document. Each writer
+  CacheAlternateVector                    vector;  // Vector for the document. Each writer
                                                    // maintains a pointer to this vector and
                                                    // writes it down to disk.
   CacheKey single_doc_key;                         // Key for the resident alternate.

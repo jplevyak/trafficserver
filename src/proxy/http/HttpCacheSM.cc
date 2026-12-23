@@ -49,12 +49,12 @@ DbgCtl dbg_ctl_http_cache{"http_cache"};
 
 // Background fill and max_doc_size conflict with read-while-writer; validate_rww applies the same rules to the global setting.
 int8_t
-HttpCacheSM::HttpConfigAccessorImpl::get_read_while_writer() const
+HttpCacheSM::ReadPolicy::read_while_writer_mode() const
 {
-  if (_params == nullptr || _params->background_fill_threshold > 0.0 || cache_config_max_doc_size > 0) {
+  if (_config == nullptr || _config->background_fill_threshold > 0.0 || cache_config_max_doc_size > 0) {
     return 0;
   }
-  return _params->cache_enable_read_while_writer;
+  return _config->cache_enable_read_while_writer;
 }
 
 ////
@@ -351,11 +351,12 @@ HttpCacheSM::do_cache_open_read(const HttpCacheKey &key)
   // Initialising read-while-write-inprogress flag
   this->readwhilewrite_inprogress = false;
 
+  read_policy.reset(this->read_request_hdr, &http_params);
   if (master_sm && master_sm->t_state.cache_info.volume_host_rec) {
-    action_handle = cacheProcessor.open_read(this, &key, this->read_request_hdr, &http_params, CACHE_FRAG_TYPE_HTTP,
-                                             master_sm->t_state.cache_info.volume_host_rec);
+    action_handle =
+      cacheProcessor.open_read(this, &key, &read_policy, CACHE_FRAG_TYPE_HTTP, master_sm->t_state.cache_info.volume_host_rec);
   } else {
-    action_handle = cacheProcessor.open_read(this, &key, this->read_request_hdr, &http_params);
+    action_handle = cacheProcessor.open_read(this, &key, &read_policy);
   }
 
   if (action_handle != ACTION_RESULT_DONE) {
@@ -382,10 +383,11 @@ HttpCacheSM::open_read(const HttpCacheKey *key, URL *url, HTTPHdr *hdr, const Ov
 {
   Action *act_return;
 
-  cache_key         = *key;
-  lookup_url        = url;
-  read_request_hdr  = hdr;
-  http_params       = HttpConfigAccessorImpl(params);
+  cache_key        = *key;
+  lookup_url       = url;
+  read_request_hdr = hdr;
+  http_params      = HttpConfigAccessorImpl(params);
+  read_policy.set_config(params);
   read_pin_in_cache = pin_in_cache;
   ink_assert(pending_action == nullptr);
   SET_HANDLER(&HttpCacheSM::state_cache_open_read);
@@ -450,14 +452,15 @@ HttpCacheSM::open_write(const HttpCacheKey *key, URL *url, HTTPHdr *request, Cac
     return ACTION_RESULT_DONE;
   }
 
-  CacheHTTPInfo *info          = allow_multiple ? reinterpret_cast<CacheHTTPInfo *>(CACHE_ALLOW_MULTIPLE_WRITES) : old_info;
-  Action        *action_handle = nullptr;
+  CacheAlternateWrite const write         = allow_multiple || old_info == nullptr ? CacheAlternateWrite::add(allow_multiple) :
+                                                                                    CacheAlternateWrite::update(http_alternate(*old_info));
+  Action                   *action_handle = nullptr;
 
   if (master_sm->t_state.cache_info.volume_host_rec) {
-    action_handle =
-      cacheProcessor.open_write(this, key, info, pin_in_cache, CACHE_FRAG_TYPE_HTTP, master_sm->t_state.cache_info.volume_host_rec);
+    action_handle = cacheProcessor.open_write(this, key, write, pin_in_cache, CACHE_FRAG_TYPE_HTTP,
+                                              master_sm->t_state.cache_info.volume_host_rec);
   } else {
-    action_handle = cacheProcessor.open_write(this, key, info, pin_in_cache);
+    action_handle = cacheProcessor.open_write(this, key, write, pin_in_cache);
   }
 
   if (action_handle != ACTION_RESULT_DONE) {

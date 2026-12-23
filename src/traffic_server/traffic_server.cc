@@ -32,6 +32,7 @@
 
 #include "iocore/aio/AIO.h"
 #include "iocore/cache/Store.h"
+#include "proxy/http/HttpCache.h"
 #include "iocore/eventsystem/Watchdog.h"
 #include "tscore/TSSystemState.h"
 #include "tscore/Version.h"
@@ -2323,6 +2324,7 @@ main(int /* argc ATS_UNUSED */, const char **argv)
   ink_net_init(ts::ModuleVersion(1, 0, ts::ModuleVersion::PRIVATE));
   ink_aio_init(ts::ModuleVersion(1, 0, ts::ModuleVersion::PRIVATE));
   ink_cache_init(ts::ModuleVersion(1, 0, ts::ModuleVersion::PRIVATE));
+  http_cache_init();
   ink_hostdb_init(
     ts::ModuleVersion(HOSTDB_MODULE_INTERNAL_VERSION._major, HOSTDB_MODULE_INTERNAL_VERSION._minor, ts::ModuleVersion::PRIVATE));
   ink_dns_init(

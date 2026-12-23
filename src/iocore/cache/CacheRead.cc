@@ -22,10 +22,9 @@
  */
 
 #include "P_CacheDoc.h"
-#include "P_CacheHttp.h"
+#include "P_CacheAlternateVector.h"
 #include "P_CacheInternal.h"
 #include "CacheVC.h"
-#include "iocore/cache/HttpTransactCache.h"
 #include "tscore/InkErrno.h"
 #include "ts/ats_probe.h"
 
@@ -51,28 +50,28 @@ DbgCtl dbg_ctl_cache_hit_evac{"cache_hit_evac"};
 constexpr int MAX_READ_RECURSION_DEPTH = 10;
 
 bool
-is_read_while_writer_enabled(const HttpConfigAccessor *params)
+is_read_while_writer_enabled(const CacheReadPolicy *policy)
 {
-  if (params != nullptr) {
-    return params->get_read_while_writer() != 0;
+  if (policy != nullptr) {
+    return policy->is_read_while_writer_enabled();
   }
   return cache_config_read_while_writer != 0;
 }
 
 int
-read_while_writer_max_retries(const HttpConfigAccessor *params)
+read_while_writer_max_retries(const CacheReadPolicy *policy)
 {
-  if (params != nullptr) {
-    return params->get_read_while_writer_max_retries();
+  if (policy != nullptr) {
+    return policy->read_while_writer_max_retries();
   }
   return cache_config_read_while_writer_max_retries;
 }
 
 int
-read_while_writer_retry_delay(const HttpConfigAccessor *params)
+read_while_writer_retry_delay(const CacheReadPolicy *policy)
 {
-  if (params != nullptr) {
-    return params->get_read_while_writer_retry_delay();
+  if (policy != nullptr) {
+    return policy->read_while_writer_retry_delay();
   }
   return cache_read_while_writer_retry_delay;
 }
@@ -98,16 +97,13 @@ static constexpr bool test_force_corrupt_doc = false;
 } // end anonymous namespace
 
 uint32_t
-CacheVC::load_http_info(CacheHTTPInfoVector *info, Doc *doc, RefCountObj *block_ptr)
+CacheVC::load_alternates(CacheAlternateVector *info, Doc *doc, RefCountObj *block_ptr)
 {
-  // The well-known string indexes, presence bits and slot accelerators these headers carry were
-  // rebuilt by HTTPInfo::unmarshal(), which every marshalled object passes through exactly once.
-  // This used to be done here instead, gated on the object being older than the running cache
-  // version and on the fragment not coming from the RAM cache. Both gates were wrong: an object
-  // written by a same-version build with a different well-known string table needs the same fixup,
-  // and with proxy.config.cache.ram_cache.compress enabled the RAM cache holds the object still
-  // marshalled, so a hit on it reaches here unfixed.
-  return info->get_handles(doc->hdr(), doc->hlen, block_ptr);
+  CacheAlternateCodec const *codec = alternate_codec(doc->doc_type);
+  if (!codec) {
+    return static_cast<uint32_t>(-1);
+  }
+  return info->attach(*codec, doc->hdr(), doc->hlen, block_ptr);
 }
 
 int
@@ -124,8 +120,42 @@ CacheVC::openReadFromWriterFailure(int event, Event *e)
   return EVENT_DONE;
 }
 
+/** The alternates a reader can choose from while an object is being written, and the writer of each.
+
+    The alternates are copies, so a reader can select from them without the stripe lock and the writers' locks, which keep
+    the originals alive.
+ */
+struct WriterCandidates {
+  CacheAlternateVector   alternates;
+  std::vector<CacheVC *> writers; ///< The writer of each alternate, or nullptr if it is already in the cache. Not to be
+                                  ///< dereferenced until writer_done() has found it still writing.
+
+  void
+  add(CacheAlternate *alternate, CacheVC *writer)
+  {
+    CacheAlternate const copy = alternate->copy();
+    alternates.insert(&copy);
+    writers.push_back(writer);
+  }
+};
+
 namespace
 {
+/// The writer openReadChooseWriter() left the choice of to openReadSelectWriter().
+constexpr int EVENT_SELECT_WRITER = EVENT_RESTART_DELAYED + 1;
+
+/// The writer, no newer than a reader that started at @a start_time, of @a alternate, or nullptr.
+CacheVC *
+find_writer(OpenDirEntry *od, CacheAlternate *alternate, ink_hrtime start_time)
+{
+  for (CacheVC *w = od->writers.head; w; w = w->opendir_link.next) {
+    if (w->start_time <= start_time && alternate->is_same(w->alternate)) {
+      return w;
+    }
+  }
+  return nullptr;
+}
+
 // Holds the mutex of each writer whose state a reader examines. A writer changes that state under its own mutex only.
 class WriterLocks
 {
@@ -157,7 +187,7 @@ private:
 } // namespace
 
 int
-CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
+CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */, WriterCandidates &candidates)
 {
   intptr_t    err = ECACHE_DOC_BUSY;
   CacheVC    *w   = nullptr;
@@ -169,7 +199,7 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
     return EVENT_RETURN;
   }
 
-  if (frag_type != CACHE_FRAG_TYPE_HTTP) {
+  if (!has_alternates(frag_type)) {
     ink_assert(od->num_writers == 1);
     w = od->writers.head;
     if (w->start_time > start_time) {
@@ -195,7 +225,7 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
       vector.insert(write_vector->get(c));
     }
     // check if all the writers who came before this reader have
-    // set the http_info.
+    // set the alternate.
     for (w = static_cast<CacheVC *>(od->writers.head); w; w = static_cast<CacheVC *>(w->opendir_link.next)) {
       if (w->start_time > start_time) {
         continue;
@@ -208,7 +238,7 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
       if (w->closed < 0) {
         continue;
       }
-      if (!w->closed && !is_read_while_writer_enabled(params)) {
+      if (!w->closed && !is_read_while_writer_enabled(policy)) {
         return -err;
       }
       if (w->alternate_index != CACHE_ALT_INDEX_DEFAULT) {
@@ -249,21 +279,24 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
       }
       return -ECACHE_NO_DOC;
     }
-    if (cache_config_select_alternate) {
-      alternate_index = HttpTransactCache::SelectFromAlternates(&vector, &request, params);
+    if (cache_config_select_alternate && policy) {
+      // Selecting must not block under the stripe lock. Copying the alternates is only worth it when it can.
+      if (policy->can_select_block()) {
+        for (int i = 0; i < vector.count(); ++i) {
+          candidates.add(vector.get(i), find_writer(od, vector.get(i), start_time));
+        }
+        vector.clear(false);
+        od = nullptr;
+        return EVENT_SELECT_WRITER;
+      }
+      alternate_index = policy->select(vector.view());
       if (alternate_index < 0) {
         return -ECACHE_ALT_MISS;
       }
     } else {
       alternate_index = 0;
     }
-    CacheHTTPInfo *obj = vector.get(alternate_index);
-    for (w = static_cast<CacheVC *>(od->writers.head); w; w = static_cast<CacheVC *>(w->opendir_link.next)) {
-      if (w->start_time <= start_time && obj->m_alt == w->alternate.m_alt) {
-        write_vc = w;
-        break;
-      }
-    }
+    write_vc = find_writer(od, vector.get(alternate_index), start_time);
     vector.clear(false);
     if (!write_vc) {
       DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer alternate different: %d", this, first_key.slice32(1), alternate_index);
@@ -275,6 +308,30 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
          write_vc->earliest_key.slice32(1), vector.count(), alternate_index, od->num_writers, write_vc);
   }
   return EVENT_NONE;
+}
+
+/** Select from the alternates openReadChooseWriter() collected, once the stripe lock is released.
+
+    The writer chosen may finish while this runs, so openReadFromWriter() starts over with write_vc set, as it does after a
+    retry, and checks that the writer is still there.
+ */
+int
+CacheVC::openReadSelectWriter(WriterCandidates &candidates)
+{
+  ink_assert(stripe->mutex->thread_holding != this_ethread());
+
+  alternate_index = policy->select(candidates.alternates.view());
+  if (alternate_index < 0) {
+    SET_HANDLER(&CacheVC::openReadFromWriterFailure);
+    return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-ECACHE_ALT_MISS));
+  }
+  write_vc = candidates.writers[alternate_index];
+  if (!write_vc) {
+    DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer alternate different: %d", this, first_key.slice32(1), alternate_index);
+    SET_HANDLER(&CacheVC::openReadStartHead);
+    return openReadStartHead(EVENT_IMMEDIATE, nullptr);
+  }
+  return openReadFromWriter(EVENT_IMMEDIATE, nullptr);
 }
 
 int
@@ -313,8 +370,12 @@ CacheVC::openReadFromWriter(int event, Event *e)
     ink_assert(od == stripe->open_read(&first_key));
   }
   if (!write_vc) {
-    int ret = openReadChooseWriter(event, e);
-    if (ret < 0) {
+    WriterCandidates candidates;
+    int              ret = openReadChooseWriter(event, e, candidates);
+    if (ret == EVENT_SELECT_WRITER) {
+      MUTEX_RELEASE(lock);
+      return openReadSelectWriter(candidates);
+    } else if (ret < 0) {
       MUTEX_RELEASE(lock);
       SET_HANDLER(&CacheVC::openReadFromWriterFailure);
       return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(ret));
@@ -328,8 +389,8 @@ CacheVC::openReadFromWriter(int event, Event *e)
       VC_SCHED_WRITER_LOCK_RETRY();
     } else if (ret == EVENT_CONT) {
       ink_assert(!write_vc);
-      if (writer_lock_retry < read_while_writer_max_retries(params)) {
-        VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(params));
+      if (writer_lock_retry < read_while_writer_max_retries(policy)) {
+        VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy));
       } else {
         return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-err));
       }
@@ -364,49 +425,49 @@ CacheVC::openReadFromWriter(int event, Event *e)
     SET_HANDLER(&CacheVC::openReadStartHead);
     return openReadStartHead(EVENT_IMMEDIATE, nullptr);
   }
-  // allow reading from unclosed writer for http requests only.
-  ink_assert(frag_type == CACHE_FRAG_TYPE_HTTP || write_vc->closed);
+  // allow reading from unclosed writer for types with alternates only.
+  ink_assert(has_alternates(frag_type) || write_vc->closed);
   if (!write_vc->closed && !write_vc->fragment) {
-    if (!is_read_while_writer_enabled(params) || frag_type != CACHE_FRAG_TYPE_HTTP ||
-        writer_lock_retry >= read_while_writer_max_retries(params)) {
+    if (!is_read_while_writer_enabled(policy) || !has_alternates(frag_type) ||
+        writer_lock_retry >= read_while_writer_max_retries(policy)) {
       MUTEX_RELEASE(writer_lock);
       MUTEX_RELEASE(lock);
       return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-err));
     }
     DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer: closed:%d, fragment:%d, retry: %d", this, first_key.slice32(1),
          write_vc->closed, write_vc->fragment, writer_lock_retry);
-    VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(params));
+    VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy));
   }
   MUTEX_RELEASE(lock);
 
   if (!write_vc->io.ok()) {
     return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-err));
   }
-  if (frag_type == CACHE_FRAG_TYPE_HTTP) {
-    DDbg(dbg_ctl_cache_read_agg, "%p: key: %X http passed stage 1, closed: %d, frag: %d", this, first_key.slice32(1),
-         write_vc->closed, write_vc->fragment);
+  if (has_alternates(frag_type)) {
+    DDbg(dbg_ctl_cache_read_agg, "%p: key: %X passed stage 1, closed: %d, frag: %d", this, first_key.slice32(1), write_vc->closed,
+         write_vc->fragment);
     if (!write_vc->alternate.valid()) {
       return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-err));
     }
-    alternate.copy(&write_vc->alternate);
+    alternate = write_vc->alternate.copy();
     vector.insert(&alternate);
-    alternate.object_key_get(&key);
+    key                 = alternate.object_key();
     write_vc->f.readers = 1;
     ATS_PROBE6(cache_rww_reader_attach, stripe->fd, first_key.slice64(0), reinterpret_cast<intptr_t>(this),
                reinterpret_cast<intptr_t>(write_vc), cod->num_writers, write_vc->total_len);
     if (!(write_vc->f.update && write_vc->total_len == 0)) {
       key = write_vc->earliest_key;
       if (!write_vc->closed) {
-        alternate.object_size_set(write_vc->vio.nbytes);
+        alternate.set_object_size(write_vc->vio.nbytes);
       } else {
-        alternate.object_size_set(write_vc->total_len);
+        alternate.set_object_size(write_vc->total_len);
       }
     } else {
       key = write_vc->update_key;
       ink_assert(write_vc->closed);
       DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer header update", this, first_key.slice32(1));
       // Update case (b) : grab doc_len from the writer's alternate
-      doc_len = alternate.object_size_get();
+      doc_len = alternate.object_size();
       if (write_vc->update_key == cod->single_doc_key && (cod->move_resident_alt || write_vc->f.rewrite_resident_alt) &&
           write_vc->first_buf.get()) {
         // the resident alternate is being updated and its a
@@ -436,7 +497,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
       return openReadStartEarliest(event, e);
     }
   } else {
-    DDbg(dbg_ctl_cache_read_agg, "%p: key: %X non-http passed stage 1", this, first_key.slice32(1));
+    DDbg(dbg_ctl_cache_read_agg, "%p: key: %X without alternates passed stage 1", this, first_key.slice32(1));
     key = write_vc->earliest_key;
   }
   if (write_vc->fragment) {
@@ -604,11 +665,11 @@ CacheVC::openReadReadDone(int event, Event *e)
         DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead writer aborted: %" PRId64, this, first_key.slice32(1), vio.ndone);
         goto Lerror;
       }
-      if (writer_lock_retry < read_while_writer_max_retries(params)) {
+      if (writer_lock_retry < read_while_writer_max_retries(policy)) {
         DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead retrying: %" PRId64, this, first_key.slice32(1), vio.ndone);
         ATS_PROBE6(cache_rww_reader_starve, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), vio.ndone, doc_len,
                    writer_lock_retry);
-        VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(params)); // wait for writer
+        VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy)); // wait for writer
       } else {
         DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead retries exhausted, bailing..: %" PRId64, this, first_key.slice32(1),
              vio.ndone);
@@ -619,10 +680,8 @@ CacheVC::openReadReadDone(int event, Event *e)
   Lerror: {
     // Keep the lock on stripe->mutex, for dir_delete.
     char tmpstring[CRYPTO_HEX_SIZE];
-    if (request.valid()) {
-      int         url_length;
-      const char *url_text = request.url_get()->string_get_ref(&url_length);
-      Warning("Document %s truncated, url[%.*s] .. clearing", earliest_key.toHexStr(tmpstring), url_length, url_text);
+    if (policy) {
+      Warning("Document %s truncated, url[%s] .. clearing", earliest_key.toHexStr(tmpstring), policy->describe().c_str());
     } else {
       Warning("Document %s truncated .. clearing", earliest_key.toHexStr(tmpstring));
     }
@@ -655,7 +714,7 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       vio.ndone = doc_len;
       return calluser(VC_EVENT_EOS);
     }
-    HTTPInfo::FragOffset *frags = alternate.get_frag_table();
+    CacheAlternate::FragOffset *frags = alternate.frag_offsets();
     if (dbg_ctl_cache_seek.on()) {
       char b[CRYPTO_HEX_SIZE], c[CRYPTO_HEX_SIZE];
       Dbg(dbg_ctl_cache_seek, "Seek @ %" PRId64 " in %s from #%d @ %" PRId64 "/%d:%s", seek_to, first_key.toHexStr(b), fragment,
@@ -666,9 +725,9 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
        The essential difference is the existence of a fragment table.
     */
     if (frags) {
-      int                  target   = 0;
-      HTTPInfo::FragOffset next_off = frags[target];
-      int                  lfi      = static_cast<int>(alternate.get_frag_offset_count()) - 1;
+      int                        target   = 0;
+      CacheAlternate::FragOffset next_off = frags[target];
+      int                        lfi      = static_cast<int>(alternate.frag_offset_count()) - 1;
       ink_assert(lfi >= 0); // because it's not a single frag doc.
 
       /* Note: frag[i].offset is the offset of the first byte past the
@@ -725,21 +784,15 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
                key.toHexStr(target_key_str));
     }
 
-    // This shouldn't happen for HTTP assets but it does
+    // This shouldn't happen for assets with alternates but it does
     // occasionally in production. This is a temporary fix
     // to clean up broken objects until the root cause can
     // be found. It must be the case that either the fragment
     // offsets are incorrect or a fragment table isn't being
     // created when it should be.
-    if (frag_type == CACHE_FRAG_TYPE_HTTP && bytes < 0) {
+    if (has_alternates(frag_type) && bytes < 0) {
       char xt[CRYPTO_HEX_SIZE];
       char yt[CRYPTO_HEX_SIZE];
-
-      int         url_length = 0;
-      char const *url_text   = nullptr;
-      if (request.valid()) {
-        url_text = request.url_get()->string_get_ref(&url_length);
-      }
 
       int64_t prev_frag_size = 0;
       if (fragment && frags) {
@@ -747,9 +800,9 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       }
 
       Warning("cache_seek range request bug: read %s targ %s - %s frag # %d (prev_frag %" PRId64 ") @ %" PRId64 "/%d for %" PRId64
-              " tot %" PRId64 " url '%.*s'",
+              " tot %" PRId64 " url '%s'",
               doc->key.toHexStr(xt), key.toHexStr(yt), f.single_fragment ? "single" : "multi", fragment, prev_frag_size, doc_pos,
-              doc->len, bytes, doc->total_len, url_length, url_text);
+              doc->len, bytes, doc->total_len, policy ? policy->describe().c_str() : "");
 
       doc->magic = DOC_CORRUPT;
 
@@ -835,7 +888,7 @@ Lread: {
     }
     DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadMain retrying: %" PRId64, this, first_key.slice32(1), vio.ndone);
     SET_HANDLER(&CacheVC::openReadMain);
-    VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(params));
+    VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy));
   }
   if (is_action_tag_set("cache")) {
     ink_release_assert(false);
@@ -945,15 +998,18 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
     }
     // read has detected that alternate does not exist in the cache.
     // rewrite the vector.
-    if (!f.read_from_writer_called && frag_type == CACHE_FRAG_TYPE_HTTP) {
+    if (!f.read_from_writer_called && has_alternates(frag_type)) {
       // don't want any writers while we are evacuating the vector
       if (!stripe->open_write(this, false, 1)) {
-        Doc     *doc1 = reinterpret_cast<Doc *>(first_buf->data());
-        uint32_t len  = this->load_http_info(write_vector, doc1);
-        ink_assert(len == doc1->hlen && write_vector->count() > 0);
-        write_vector->remove(alternate_index, true);
+        Doc       *doc1      = reinterpret_cast<Doc *>(first_buf->data());
+        bool const is_loaded = this->load_alternates(write_vector, doc1) == doc1->hlen;
+        ink_assert(is_loaded && write_vector->count() > 0);
+        // A vector that did not load may not have an alternate at this index.
+        if (is_loaded) {
+          write_vector->remove(alternate_index, true);
+        }
         // if the vector had one alternate, delete it's directory entry
-        if (len != doc1->hlen || !write_vector->count()) {
+        if (!is_loaded || !write_vector->count()) {
           // sometimes the delete fails when there is a race and another read
           // finds that the directory entry has been overwritten
           // (cannot assert on the return value)
@@ -1045,7 +1101,7 @@ CacheVC::openReadVecWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */
     }
     if (io.ok()) {
       ink_assert(f.evac_vector);
-      ink_assert(frag_type == CACHE_FRAG_TYPE_HTTP);
+      ink_assert(has_alternates(frag_type));
       ink_assert(!buf);
       f.evac_vector   = false;
       last_collision  = nullptr;
@@ -1057,15 +1113,11 @@ CacheVC::openReadVecWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */
       if (od->move_resident_alt) {
         stripe->directory.insert(&od->single_doc_key, stripe, &od->single_doc_dir);
       }
-      int alt_ndx = HttpTransactCache::SelectFromAlternates(write_vector, &request, params);
       stripe->close_write(this);
-      if (alt_ndx >= 0) {
-        vector.clear();
-        // we don't need to start all over again, since we already
-        // have the vector in memory. But this is simpler and this
-        // case is rare.
-        goto Lrestart;
-      }
+      vector.clear();
+      // Start over rather than select from the vector in memory: selecting can block, which it must not under the stripe
+      // lock, and this case is rare.
+      goto Lrestart;
     } else {
       stripe->close_write(this);
     }
@@ -1191,41 +1243,30 @@ CacheVC::openReadStartHead(int event, Event *e)
   // A probe that ran out of collisions falls out of the locked block as a miss.
   goto Ldone;
 Lunlocked: {
-  // Alternate selection reads the cached request and response headers in place. Those headers may be shared with
-  // other readers, so it must not write them, including through lazy caches such as HTTPHdr::url_get().
-  CacheHTTPInfo *alternate_tmp;
-  if (frag_type == CACHE_FRAG_TYPE_HTTP) {
+  // Alternate selection reads the cached metadata in place. It may be shared with other readers, so nothing here may
+  // write it.
+  CacheAlternate *alternate_tmp;
+  if (has_alternates(frag_type)) {
     uint32_t uml;
     ink_assert(doc->hlen);
     if (!doc->hlen) {
       goto Ldone;
     }
-    if ((uml = this->load_http_info(&vector, doc)) != doc->hlen) {
-      HTTPCacheAlt *alt        = reinterpret_cast<HTTPCacheAlt *>(doc->hdr());
-      int32_t       alt_length = 0;
-      // count should be reasonable, as vector is initialized and unlikely to be too corrupted
-      // by bad disk data - count should be the number of successfully unmarshalled alts.
-      for (int32_t i = 0; i < vector.count(); ++i) {
-        CacheHTTPInfo *info = vector.get(i);
-        if (info && info->m_alt) {
-          alt_length += info->m_alt->m_unmarshal_len;
-        }
-      }
+    if ((uml = this->load_alternates(&vector, doc)) != doc->hlen) {
       Note("OpenReadHead failed for cachekey %X : vector inconsistency - "
            "unmarshalled %d expecting %d in %d (base=%zu, ver=%d:%d) "
-           "- vector n=%d size=%d"
-           "first alt=%d[%s]",
-           key.slice32(0), uml, doc->hlen, doc->len, sizeof(Doc), doc->v_major, doc->v_minor, vector.count(), alt_length,
-           static_cast<int>(alt->m_magic),
-           (CacheAltMagic::ALIVE == alt->m_magic     ? "alive" :
-            CacheAltMagic::MARSHALED == alt->m_magic ? "serial" :
-            CacheAltMagic::DEAD == alt->m_magic      ? "dead" :
-                                                       "bogus"));
+           "- vector n=%d %s",
+           key.slice32(0), uml, doc->hlen, doc->len, sizeof(Doc), doc->v_major, doc->v_minor, vector.count(),
+           alternate_codec(frag_type)->describe_block(doc->hdr(), doc->hlen).c_str());
       err = ECACHE_BAD_META_DATA;
       goto Lremove;
     }
-    if (cache_config_select_alternate) {
-      alternate_index = HttpTransactCache::SelectFromAlternates(&vector, &request, params);
+    if (vector.count() == 0) {
+      err = ECACHE_ALT_MISS;
+      goto Ldone;
+    }
+    if (cache_config_select_alternate && policy) {
+      alternate_index = policy->select(vector.view());
       if (alternate_index < 0) {
         err = ECACHE_ALT_MISS;
         goto Ldone;
@@ -1239,9 +1280,9 @@ Lunlocked: {
       goto Lremove;
     }
 
-    alternate.copy_shallow(alternate_tmp);
-    alternate.object_key_get(&key);
-    doc_len = alternate.object_size_get();
+    alternate = *alternate_tmp;
+    key       = alternate.object_key();
+    doc_len   = alternate.object_size();
     if (key == doc->key) { // is this my data?
       f.single_fragment = doc->single_fragment();
       ink_assert(f.single_fragment); // otherwise need to read earliest
@@ -1253,17 +1294,13 @@ Lunlocked: {
     }
 
     // Now that we have selected an alternate, validate that the content length and object size match
-    MIMEField *field = alternate.response_get()->field_find(static_cast<std::string_view>(MIME_FIELD_CONTENT_LENGTH));
-    if (field) {
-      uint64_t cl = static_cast<uint64_t>(field->value_get_int64());
-      if (cl != doc_len) {
-        Warning("OpenReadHead failed for cachekey %X : alternate content length doesn't match doc_len %" PRId64 " != %" PRId64,
-                key.slice32(0), cl, doc_len);
-        ts::Metrics::Counter::increment(cache_rsb.read_invalid);
-        ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_invalid);
-        err = ECACHE_BAD_META_DATA;
-        goto Ldone;
-      }
+    if (!alternate.is_size_consistent(static_cast<int64_t>(doc_len))) {
+      Warning("OpenReadHead failed for cachekey %X : alternate content length doesn't match doc_len %" PRIu64, key.slice32(0),
+              doc_len);
+      ts::Metrics::Counter::increment(cache_rsb.read_invalid);
+      ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_invalid);
+      err = ECACHE_BAD_META_DATA;
+      goto Ldone;
     }
 
   } else {
@@ -1277,7 +1314,7 @@ Lunlocked: {
     char xt[CRYPTO_HEX_SIZE], yt[CRYPTO_HEX_SIZE];
     DbgPrint(dbg_ctl_cache_read, "CacheReadStartHead - read %s target %s - %s %d of %" PRId64 " bytes, %d fragments",
              doc->key.toHexStr(xt), key.toHexStr(yt), f.single_fragment ? "single" : "multi", doc->len, doc->total_len,
-             alternate.get_frag_offset_count());
+             alternate.frag_offset_count());
   }
   // the first fragment might have been gc'ed. Make sure the first
   // fragment is there before returning CACHE_EVENT_OPEN_READ

@@ -26,6 +26,8 @@
 #include "../P_CacheDir.h"
 #include "../P_CacheDoc.h"
 #include "../P_CacheInternal.h"
+#include "api/HttpAPIHooks.h"
+#include "api/InkAPIInternal.h"
 #include "tscore/InkErrno.h"
 
 #include <algorithm>
@@ -33,6 +35,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -313,14 +316,13 @@ make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::funct
   Doc              *doc  = init_doc(data, first_key, object_key, hlen);
   REQUIRE(info.marshal(doc->hdr(), hlen) == hlen);
   info.destroy();
-  REQUIRE(CacheVC::unmarshal_http_info(doc, data));
+  REQUIRE(CacheVC::unmarshal_alternates(doc, data));
   return data;
 }
 
-/** An HTTP doc whose header block is all zeros, so CacheHTTPInfoVector::get_handles() finds no alternate.
+/** An HTTP doc whose header block is all zeros and exactly one alternate long.
 
-    The block is exactly one alternate long. get_handles() only walks a block longer than that, and a longer zero block trips
-    its ink_assert on the first alternate in a debug build, so this is the longest bad block that fails without asserting.
+    CacheAlternateVector::attach() only walks a block longer than that, so it finds no alternate at all.
  */
 Ptr<IOBufferData>
 make_zero_vector_doc(CacheKey const &first_key)
@@ -330,6 +332,64 @@ make_zero_vector_doc(CacheKey const &first_key)
   Ptr<IOBufferData> data = new_doc_buffer();
   init_doc(data, first_key, object_key, sizeof(HTTPCacheAlt));
   return data;
+}
+
+/** An HTTP doc with two alternates that both match TEST_URL, whose bodies are in fragments the cache does not have. */
+Ptr<IOBufferData>
+make_missing_bodies_doc(CacheKey const &first_key)
+{
+  CacheAlternateVector alternates;
+  for (int i = 0; i < 2; ++i) {
+    CacheKey object_key;
+    rand_CacheKey(&object_key);
+    HTTPInfo info;
+    info.create();
+    build_hdrs(info, TEST_URL);
+    info.object_key_set(object_key);
+    info.object_size_set(BODY_LEN);
+    CacheAlternate const alternate = http_alternate(info);
+    alternates.insert(&alternate);
+  }
+
+  CacheKey doc_key;
+  rand_CacheKey(&doc_key);
+  int const         hlen = alternates.marshal_length();
+  Ptr<IOBufferData> data = new_doc_buffer();
+  Doc              *doc  = init_doc(data, first_key, doc_key, hlen);
+  // The header block is written by itself, so the doc holds no body.
+  doc->len       = sizeof(Doc) + hlen;
+  doc->total_len = 0;
+  REQUIRE(alternates.marshal(doc->hdr(), hlen) == hlen);
+  REQUIRE(CacheVC::unmarshal_alternates(doc, data));
+  return data;
+}
+
+/** An HTTP doc with a good alternate that matches TEST_URL, then a corrupt one. */
+Ptr<IOBufferData>
+make_corrupt_second_doc(CacheKey const &first_key)
+{
+  Ptr<IOBufferData> data = make_missing_bodies_doc(first_key);
+  Doc              *doc  = reinterpret_cast<Doc *>(data->data());
+  int const         len  = reinterpret_cast<HTTPCacheAlt *>(doc->hdr())->m_unmarshal_len;
+  REQUIRE(static_cast<uint32_t>(len) < doc->hlen);
+  reinterpret_cast<HTTPCacheAlt *>(doc->hdr() + len)->m_magic = CacheAltMagic::DEAD;
+  return data;
+}
+
+/// What select_alt_hook() has seen.
+struct {
+  int calls      = 0;
+  int calls_held = 0; ///< The calls made while the calling thread held a stripe lock.
+} select_alt_seen;
+
+int
+select_alt_hook(TSCont /* contp ATS_UNUSED */, TSEvent /* event ATS_UNUSED */, void * /* edata ATS_UNUSED */)
+{
+  ++select_alt_seen.calls;
+  if (std::any_of(gstripes, gstripes + gnstripes, [](StripeSM *s) { return s->mutex->thread_holding == this_ethread(); })) {
+    ++select_alt_seen.calls_held;
+  }
+  return 0;
 }
 
 constexpr std::string_view VARIANT_FIELD = "X-Test-Variant";
@@ -490,6 +550,12 @@ private:
     return _readers.back().get();
   }
 
+  HttpReadPolicy *
+  new_policy(HTTPHdr *request)
+  {
+    return &_policies.emplace_back(request, &_params);
+  }
+
   /** A CacheVC in the state Cache::open_read leaves for a hit whose first fragment has just been read: the entry from the
       probe, the read buffer, a completed AIO, and the Read gauges counted. */
   CacheVC *
@@ -501,11 +567,10 @@ private:
     vc->vio.op                                 = VIO::READ;
     vc->op_type                                = READ;
     vc->frag_type                              = CACHE_FRAG_TYPE_HTTP;
-    vc->request.copy_shallow(request ? request : _request.request_get());
-    vc->params         = &_params;
-    vc->dir            = entry.dir;
-    vc->first_dir      = entry.dir;
-    vc->last_collision = entry.last_collision;
+    vc->policy                                 = new_policy(request ? request : _request.request_get());
+    vc->dir                                    = entry.dir;
+    vc->first_dir                              = entry.dir;
+    vc->last_collision                         = entry.last_collision;
     ts::Metrics::Gauge::increment(cache_rsb.status[READ].active);
     ts::Metrics::Gauge::increment(_stripe->cache_vol->vol_rsb.status[READ].active);
     vc->buf                 = data;
@@ -561,6 +626,7 @@ private:
   HTTPInfo                             _request;
   HTTPInfo                             _variant_request; ///< _request with the field vary_on_two_lines adds
   MockHttpConfigAccessor               _params;
+  std::deque<MockReadPolicy>           _policies; ///< One for each read, kept until every read is done.
   std::vector<Step>                    _steps;
   std::size_t                          _next       = 0;
   int                                  _polls      = 0;
@@ -605,17 +671,17 @@ OpenReadStartHeadTest::add_cases()
     });
   }
 
-  // 2. The header block holds no alternate. The read fails and the entry goes, so a fresh copy can be stored and found.
-  // The stripe is free, so the entry is gone before the client is called back, and the client's own write of a fresh
-  // copy cannot find it. Case 3d covers a busy stripe, where the client is called back first.
-  {
+  // 2. The header block holds no alternate, or a corrupt one after a good one. The read fails and the entry goes, so a fresh copy
+  // can be stored and found. The stripe is free, so the entry is gone before the client is called back, and the client's own write
+  // of a fresh copy cannot find it. Case 3d covers a busy stripe, where the client is called back first.
+  for (auto make_doc : {make_zero_vector_doc, make_corrupt_second_doc}) {
     auto key     = std::make_shared<CacheKey>();
     auto reader  = std::make_shared<Reader *>();
     auto entry   = std::make_shared<Entry>();
     auto failure = std::make_shared<int64_t>();
     auto gauges  = std::make_shared<Gauges>();
     auto ret     = std::make_shared<int>(EVENT_CONT);
-    begin("2 bad vector, lock free");
+    begin(make_doc == make_zero_vector_doc ? "2 no alternate, lock free" : "2 corrupt alternate, lock free");
     then([=, this] {
       rand_CacheKey(key.get());
       *entry           = insert_entry(_stripe, *key, next_block());
@@ -623,7 +689,7 @@ OpenReadStartHeadTest::add_cases()
       (*reader)->watch = key.get();
       *failure         = read_failures();
       *gauges          = read_gauges(_stripe);
-      *ret             = start_head(*reader, *key, *entry, make_zero_vector_doc(*key));
+      *ret             = start_head(*reader, *key, *entry, make_doc(*key));
       // start_head returned EVENT_DONE and the gauges show the VC already freed, as 3c also checks.
       EXPECT(*ret == EVENT_DONE);
       EXPECT(read_gauges(_stripe) == *gauges);
@@ -872,7 +938,7 @@ OpenReadStartHeadTest::add_cases()
         *baseline        = read_gauges(stripe);
         *reader          = new_reader(stripe);
         attempts->push_back(*reader);
-        cacheProcessor.open_read(*reader, &key, _request.request_get(), &_params);
+        cacheProcessor.open_read(*reader, &key, new_policy(_request.request_get()));
         // A busy stripe sends open_read down its retry path, which is part 6b; try again for the try-lock miss.
         return (*reader)->calls == 1 || attempts->size() == 50;
       },
@@ -903,7 +969,7 @@ OpenReadStartHeadTest::add_cases()
       REQUIRE((*holder)->held());
       *baseline      = read_gauges(stripe);
       *reader        = new_reader(stripe);
-      Action *action = cacheProcessor.open_read(*reader, &key, _request.request_get(), &_params);
+      Action *action = cacheProcessor.open_read(*reader, &key, new_policy(_request.request_get()));
       EXPECT(action != ACTION_RESULT_DONE);
       EXPECT((*reader)->calls == 0);
       EXPECT(read_gauges(stripe) == plus(*baseline, 1));
@@ -945,7 +1011,7 @@ OpenReadStartHeadTest::add_cases()
       StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
       *baseline        = read_gauges(stripe);
       *reader          = new_reader(stripe, -1);
-      cacheProcessor.open_read(*reader, key.get(), _request.request_get(), &_params);
+      cacheProcessor.open_read(*reader, key.get(), new_policy(_request.request_get()));
     });
     wait_for([=] { return (*reader)->calls > 0; }, "the read to open");
     wait_for([=] { return read_gauges((*reader)->stripe) == *baseline; }, "the gauges to return to the baseline");
@@ -1155,7 +1221,7 @@ OpenReadStartHeadTest::add_cases()
         StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
         *hits            = ts::Metrics::Counter::load(cache_rsb.ram_cache_hits);
         *reader          = new_reader(stripe, -1);
-        cacheProcessor.open_read(*reader, key.get(), _request.request_get(), &_params);
+        cacheProcessor.open_read(*reader, key.get(), new_policy(_request.request_get()));
         return false;
       },
       "a read served from the RAM cache");
@@ -1166,6 +1232,35 @@ OpenReadStartHeadTest::add_cases()
       EXPECT((*reader)->calls == 1);
       EXPECT(!(*reader)->held_here);
       EXPECT(!(*reader)->adopt);
+    });
+  }
+
+  // 10. Both alternates have lost their bodies. The read rewrites the header block without the one it chose, starts over,
+  // chooses the other, and with none left removes the entry. A plugin's selection hook sees each choice, never with the
+  // stripe lock held. This case is last, as the hook stays installed.
+  {
+    auto key    = std::make_shared<CacheKey>();
+    auto reader = std::make_shared<Reader *>();
+    auto gauges = std::make_shared<Gauges>();
+    begin("10 missing bodies, selection hook");
+    then([=, this] {
+      http_global_hooks->append(TS_HTTP_SELECT_ALT_HOOK, new INKContInternal(select_alt_hook, nullptr));
+      rand_CacheKey(key.get());
+      Entry const entry = insert_entry(_stripe, *key, next_block());
+      *gauges           = read_gauges(_stripe);
+      *reader           = new_reader(_stripe);
+      start_head(*reader, *key, entry, make_missing_bodies_doc(*key));
+    });
+    wait_for([=] { return (*reader)->calls > 0; }, "the read to fail");
+    then([=, this] {
+      EXPECT((*reader)->calls == 1);
+      EXPECT((*reader)->event == CACHE_EVENT_OPEN_READ_FAILED);
+      EXPECT((*reader)->result == -ECACHE_NO_DOC);
+      // Two alternates the first time, one the second.
+      EXPECT(select_alt_seen.calls == 3);
+      EXPECT(select_alt_seen.calls_held == 0);
+      EXPECT(probe_offset(_stripe, *key) == 0);
+      EXPECT(read_gauges(_stripe) == *gauges);
     });
   }
 }

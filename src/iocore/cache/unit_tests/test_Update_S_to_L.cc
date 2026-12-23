@@ -54,7 +54,7 @@ public:
     switch (event) {
     case CACHE_EVENT_OPEN_READ:
       base->do_io_read();
-      REQUIRE(base->vc->alternate.get_frag_offset_count() > 8);
+      REQUIRE(base->vc->alternate.frag_offset_count() > 8);
       break;
     case CACHE_EVENT_OPEN_READ_RWW:
       break;
@@ -112,7 +112,7 @@ public:
       break;
     case CACHE_EVENT_OPEN_READ:
       base->do_io_read();
-      wt->old_info.copy(static_cast<HTTPInfo *>(&base->vc->alternate));
+      wt->old_info.copy(http_info(&base->vc->alternate));
       break;
     case VC_EVENT_READ_READY:
       base->reenable();

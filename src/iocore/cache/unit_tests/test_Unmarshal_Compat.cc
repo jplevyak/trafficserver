@@ -1,6 +1,6 @@
 /** @file
 
-  Version compatibility tests for CacheVC::unmarshal_http_info.
+  Version compatibility tests for CacheVC::unmarshal_alternates.
 
   @section license License
 
@@ -23,10 +23,13 @@
 
 #include "main.h"
 
+#include "../P_CacheAlternateVector.h"
 #include "../P_CacheDoc.h"
 #include "iocore/cache/CacheDefs.h"
 #include "proxy/hdrs/HdrHeap.h"
 #include "tscore/ink_memory.h"
+
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstring>
 #include <limits>
@@ -150,7 +153,7 @@ free_frag_offsets(HTTPCacheAlt *alt)
 
 } // end anonymous namespace
 
-TEST_CASE("unmarshal_http_info selects the decoder matching the object version", "[cache][unmarshal][compat]")
+TEST_CASE("unmarshal_alternates selects the decoder matching the object version", "[cache][unmarshal][compat]")
 {
   Ptr<IOBufferData> buf;
 
@@ -158,7 +161,7 @@ TEST_CASE("unmarshal_http_info selects the decoder matching the object version",
   {
     DocBuffer doc{make_v24_2_doc(CACHE_DB_FRAG_OFFSET_TABLE_VERSION._major, CACHE_DB_FRAG_OFFSET_TABLE_VERSION._minor)};
 
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     check_offsets_are_sequential(doc.alt());
     // Only the current decoder leaves the table in the buffer; the 24.1 one copies it out,
     // so this is what says which of the two ran.
@@ -171,14 +174,14 @@ TEST_CASE("unmarshal_http_info selects the decoder matching the object version",
 
     // The current decoder would reject this layout outright: it expects the whole table
     // to follow the alt, and only the offsets past the integral ones are there.
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     check_offsets_are_sequential(doc.alt());
     CHECK(reinterpret_cast<char *>(doc.alt()->m_frag_offsets) != doc.doc()->hdr() + ALT_MARSHAL_SIZE);
     free_frag_offsets(doc.alt());
   }
 }
 
-TEST_CASE("unmarshal_http_info reports failure on a malformed header length", "[cache][unmarshal][compat]")
+TEST_CASE("unmarshal_alternates reports failure on a malformed header length", "[cache][unmarshal][compat]")
 {
   Ptr<IOBufferData> buf;
 
@@ -189,7 +192,7 @@ TEST_CASE("unmarshal_http_info reports failure on a malformed header length", "[
     DocBuffer doc{make_v24_2_doc(CACHE_DB_FRAG_OFFSET_TABLE_VERSION._major, CACHE_DB_FRAG_OFFSET_TABLE_VERSION._minor)};
 
     doc.doc()->hlen = static_cast<uint32_t>(std::numeric_limits<int>::max()) + 1;
-    CHECK_FALSE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    CHECK_FALSE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     CHECK(doc.alt()->m_magic == CacheAltMagic::MARSHALED);
   }
 
@@ -198,7 +201,7 @@ TEST_CASE("unmarshal_http_info reports failure on a malformed header length", "[
     DocBuffer doc{make_v24_2_doc(CACHE_DB_FRAG_OFFSET_TABLE_VERSION._major, CACHE_DB_FRAG_OFFSET_TABLE_VERSION._minor)};
 
     doc.doc()->hlen = sizeof(HTTPCacheAlt) - 1;
-    CHECK_FALSE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    CHECK_FALSE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     CHECK(doc.alt()->m_magic == CacheAltMagic::MARSHALED);
   }
   SECTION("a valid alternate followed by a truncated tail")
@@ -208,13 +211,13 @@ TEST_CASE("unmarshal_http_info reports failure on a malformed header length", "[
     DocBuffer doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen + 1};
 
     memcpy(doc.doc()->hdr(), first.doc()->hdr(), hlen);
-    CHECK_FALSE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    CHECK_FALSE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     CHECK(doc.alt()->m_magic == CacheAltMagic::ALIVE);
     check_offsets_are_sequential(doc.alt());
   }
 }
 
-TEST_CASE("unmarshal_http_info repairs stale well known string indices only when it owns the block", "[cache][unmarshal][compat]")
+TEST_CASE("unmarshal_alternates repairs stale well known string indices only when it owns the block", "[cache][unmarshal][compat]")
 {
   HTTPInfo info;
 
@@ -250,7 +253,7 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
     Ptr<IOBufferData> buf;
 
     load(doc);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     REQUIRE(doc.alt()->m_response_hdr.valid());
     REQUIRE(doc.alt()->m_request_hdr.valid());
 
@@ -302,7 +305,7 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
 
     load(doc);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
 
     CHECK(presence_bits(doc) == correct_bits);
     // The getters answer from these indices in preference to the strings stored beside them, so
@@ -320,7 +323,7 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
 
     load(doc);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
 
     CHECK(presence_bits(doc) == correct_bits);
     CHECK(method_idx(doc) == correct_method_idx);
@@ -334,7 +337,7 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
 
     memcpy(doc.doc()->hdr(), marshalled.data(), hlen);
     memcpy(doc.doc()->hdr() + hlen, marshalled.data(), hlen);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     CHECK(doc.alt()->m_unmarshal_len == hlen);
     auto *second = reinterpret_cast<HTTPCacheAlt *>(doc.doc()->hdr() + hlen);
     CHECK(second->m_magic == CacheAltMagic::ALIVE);
@@ -357,7 +360,7 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
 
     memcpy(doc.doc()->hdr(), marshalled.data(), hlen);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     CHECK(presence_bits(doc) == 0);
     CHECK(method_idx(doc) == stale_method_idx);
     CHECK(scheme_idx(doc) == stale_scheme_idx);
@@ -372,7 +375,7 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
     doc.alt()->m_magic  = CacheAltMagic::MARSHALED;
     doc.doc()->hlen    -= sizeof(uint64_t);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     CHECK(presence_bits(doc) == correct_bits);
     CHECK(method_idx(doc) == correct_method_idx);
     CHECK(scheme_idx(doc) == correct_scheme_idx);
@@ -386,11 +389,11 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
     Ptr<IOBufferData> buf;
 
     load(doc);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
     REQUIRE(doc.alt()->m_magic == CacheAltMagic::ALIVE);
 
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_http_info(doc.doc(), buf));
+    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
 
     CHECK(presence_bits(doc) == 0);
     CHECK(method_idx(doc) == stale_method_idx);
@@ -398,4 +401,51 @@ TEST_CASE("unmarshal_http_info repairs stale well known string indices only when
   }
 
   info.destroy();
+}
+
+namespace
+{
+constexpr int      N_ALTERNATES   = 3;
+constexpr int      NONE_CORRUPT   = -1;                        ///< Every alternate in the block is good.
+constexpr uint32_t ATTACH_FAILURE = static_cast<uint32_t>(-1); ///< What attach() returns for a corrupt alternate.
+
+struct AttachCase {
+  char const *description; ///< What the case exercises.
+  int         corrupt;     ///< The index of the alternate to corrupt, or NONE_CORRUPT.
+  int         count;       ///< How many alternates the vector holds afterwards.
+};
+} // end anonymous namespace
+
+TEST_CASE("attach leaves no alternates behind when one is corrupt", "[cache][unmarshal]")
+{
+  auto const test = GENERATE(values<AttachCase>({
+    {"all good",         NONE_CORRUPT,     N_ALTERNATES},
+    {"first corrupt",    0,                0           },
+    {"a middle corrupt", 1,                0           },
+    {"last corrupt",     N_ALTERNATES - 1, 0           },
+  }));
+  CAPTURE(test.description, test.corrupt);
+
+  HTTPInfo info;
+  info.create();
+  build_hdrs(info, "http://www.example.com/test.html");
+  int const         alt_len = info.marshal_length();
+  int const         hlen    = N_ALTERNATES * alt_len;
+  DocBuffer         doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
+  Ptr<IOBufferData> buf;
+
+  for (int i = 0; i < N_ALTERNATES; ++i) {
+    REQUIRE(info.marshal(doc.doc()->hdr() + i * alt_len, alt_len) == alt_len);
+  }
+  info.destroy();
+  REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+  if (test.corrupt != NONE_CORRUPT) {
+    reinterpret_cast<HTTPCacheAlt *>(doc.doc()->hdr() + test.corrupt * alt_len)->m_magic = CacheAltMagic::DEAD;
+  }
+
+  CacheAlternateVector vector;
+  uint32_t const       used = vector.attach(http_alternate_codec(), doc.doc()->hdr(), hlen);
+
+  CHECK(used == (test.corrupt == NONE_CORRUPT ? static_cast<uint32_t>(hlen) : ATTACH_FAILURE));
+  CHECK(vector.count() == test.count);
 }

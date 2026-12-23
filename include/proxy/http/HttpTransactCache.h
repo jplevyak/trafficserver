@@ -31,13 +31,15 @@
 #pragma once
 
 #include "proxy/hdrs/HTTP.h"
-#include "iocore/cache/HttpConfigAccessor.h"
+#include "iocore/cache/CacheAlternate.h"
+#include "proxy/http/HttpConfigAccessor.h"
 #include "tscore/ink_time.h"
+
+#include <span>
 
 // This is needed since txn_conf->cache_guaranteed_max_lifetime is currently not
 // readily available in the cache. ToDo: We should fix this with TS-1919
 static const time_t CacheHighAgeWatermark = UINT_MAX;
-struct CacheHTTPInfoVector;
 
 enum class Variability_t {
   NONE = 0,
@@ -52,8 +54,14 @@ public:
   // content negotiation support //
   /////////////////////////////////
 
-  static int SelectFromAlternates(CacheHTTPInfoVector *cache_vector_data, HTTPHdr *client_request,
+  static int SelectFromAlternates(std::span<CacheAlternate const> alternates, HTTPHdr *client_request,
                                   const HttpConfigAccessor *cache_lookup_http_config_params);
+
+  /** Whether selecting an alternate can call a plugin.
+
+      A caller that holds a lock the plugin could block, or could need, must release it before selecting.
+   */
+  static bool has_select_alt_hook();
 
   static float calculate_quality_of_match(const HttpConfigAccessor *http_config_params, HTTPHdr *client_request,
                                           HTTPHdr *obj_client_request, HTTPHdr *obj_origin_server_response);

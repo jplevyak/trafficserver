@@ -23,7 +23,7 @@
 
 #include "CacheVC.h"
 #include "P_CacheDoc.h"
-#include "P_CacheHttp.h"
+#include "P_CacheAlternateVector.h"
 #include "P_CacheInternal.h"
 #include "iocore/cache/Cache.h"
 #include "tscore/InkErrno.h"
@@ -49,16 +49,14 @@ DbgCtl dbg_ctl_cache_insert{"cache_insert"};
 // Given a key, finds the index of the alternate which matches
 // used to get the alternate which is actually present in the document
 int
-get_alternate_index(CacheHTTPInfoVector *cache_vector, CacheKey key)
+get_alternate_index(CacheAlternateVector *cache_vector, CacheKey key)
 {
-  int            alt_count = cache_vector->count();
-  CacheHTTPInfo *obj;
+  int alt_count = cache_vector->count();
   if (!alt_count) {
     return -1;
   }
   for (int i = 0; i < alt_count; i++) {
-    obj = cache_vector->get(i);
-    if (obj->compare_object_key(&key)) {
+    if (cache_vector->get(i)->object_key() == key) {
       return i;
     }
   }
@@ -90,7 +88,7 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       // all Update cases. Need to get the alternate index.
       alternate_index = get_alternate_index(write_vector, update_key);
       Dbg(dbg_ctl_cache_update, "updating alternate index %d frags %d", alternate_index,
-          alternate_index >= 0 ? write_vector->get(alternate_index)->get_frag_offset_count() : -1);
+          alternate_index >= 0 ? write_vector->get(alternate_index)->frag_offset_count() : -1);
       // if its an alternate delete
       if (!vec) {
         ink_assert(!total_len);
@@ -124,31 +122,13 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
         // HttpSM is destructed. Instead, therefore, alternate eviction logging
         // was implemented for diags.log with the
         // proxy.config.cache.log.alternate.eviction toggle.
-        CacheHTTPInfo *info    = write_vector->get(0);
-        HTTPHdr       *request = info->request_get();
-        if (request->valid()) {
-          // Marking the request's target as dirty will guarantee that the
-          // internal members of the request used for printing the URL will be
-          // coherent and valid by the time it is printed.
-          request->mark_target_dirty();
-          // In contrast to url_string_get, this url_print interface doesn't
-          // use HTTPHdr's m_heap which is not valid at this point because the
-          // HttpSM is most likely gone.
-          int                  url_length = request->url_printed_length();
-          ats_scoped_mem<char> url_text;
-          url_text   = static_cast<char *>(ats_malloc(url_length + 1));
-          int index  = 0;
-          int offset = 0;
-          // url_print does not NULL terminate, so url_length instead of url_length + 1.
-          int ret                    = request->url_print(url_text.get(), url_length, &index, &offset);
-          url_text.get()[url_length] = '\0';
-          if (ret == 0) {
-            Note("Could not print URL of evicted alternate.");
-          } else {
-            Status("The maximum number of alternates was exceeded for a resource. "
-                   "An alternate was evicted for URL: %.*s",
-                   url_length, url_text.get());
-          }
+        std::string const name = write_vector->get(0)->describe();
+        if (name.empty()) {
+          Note("Could not print URL of evicted alternate.");
+        } else {
+          Status("The maximum number of alternates was exceeded for a resource. "
+                 "An alternate was evicted for URL: %s",
+                 name.c_str());
         }
       }
       write_vector->remove(0, true);
@@ -160,8 +140,8 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       */
       // If we are not in header only updating case. Don't copy fragments.
       if (alternate_index >= 0 &&
-          ((total_len == 0 && alternate.get_frag_offset_count() == 0) && !(f.allow_empty_doc && this->vio.nbytes == 0))) {
-        alternate.copy_frag_offsets_from(write_vector->get(alternate_index));
+          ((total_len == 0 && alternate.frag_offset_count() == 0) && !(f.allow_empty_doc && this->vio.nbytes == 0))) {
+        alternate.copy_frag_offsets_from(*write_vector->get(alternate_index));
       }
       alternate_index = write_vector->insert(&alternate, alternate_index);
     }
@@ -217,7 +197,7 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
    - f.rewrite_resident_alt. The resident alternate is rewritten.
    - f.update. Used only if the write_vector needs to be written to disk.
      Used to set the length of the alternate to total_len.
-   - write_vector. Used only if frag_type == CACHE_FRAG_TYPE_HTTP &&
+   - write_vector. Used only if has_alternates(frag_type) &&
      (f.use_first_key || f.evac_vector) is set. Write_vector is written to disk
    - alternate_index. Used only if write_vector needs to be written to disk.
      Used to find out the VC's alternate in the write_vector and set its
@@ -353,7 +333,7 @@ CacheVC::openWriteCloseHeadDone(int event, Event *e)
         }
       }
       od->first_dir = dir;
-      if (frag_type == CACHE_FRAG_TYPE_HTTP && f.single_fragment) {
+      if (has_alternates(frag_type) && f.single_fragment) {
         // fragment is tied to the vector
         od->move_resident_alt = true;
         if (!f.rewrite_resident_alt) {
@@ -383,7 +363,7 @@ CacheVC::openWriteCloseHead(int event, Event *e)
   } else {
     write_len = length;
   }
-  if (frag_type == CACHE_FRAG_TYPE_HTTP) {
+  if (has_alternates(frag_type)) {
     SET_HANDLER(&CacheVC::updateVector);
     return updateVector(EVENT_IMMEDIATE, nullptr);
   } else {
@@ -417,7 +397,7 @@ CacheVC::openWriteCloseDataDone(int event, Event *e)
       earliest_dir = dir;
     } else {
       // Store the offset only if there is a table.
-      // Currently there is no alt (and thence no table) for non-HTTP.
+      // There is no alt (and thence no table) for types without alternates.
       if (alternate.valid()) {
         alternate.push_frag_offset(write_pos);
       }
@@ -513,7 +493,7 @@ CacheVC::openWriteWriteDone(int event, Event *e)
       earliest_dir = dir;
     } else {
       // Store the offset only if there is a table.
-      // Currently there is no alt (and thence no table) for non-HTTP.
+      // There is no alt (and thence no table) for types without alternates.
       if (alternate.valid()) {
         alternate.push_frag_offset(write_pos);
       }
@@ -719,7 +699,7 @@ CacheVC::openWriteStartDone(int event, Event *e)
         goto Lcollision;
       }
 
-      if (doc->magic != DOC_MAGIC || !doc->hlen || this->load_http_info(write_vector, doc, buf.object()) != doc->hlen) {
+      if (doc->magic != DOC_MAGIC || !doc->hlen || this->load_alternates(write_vector, doc, buf.object()) != doc->hlen) {
         err = ECACHE_BAD_META_DATA;
         goto Lfailure;
       }
@@ -738,7 +718,7 @@ CacheVC::openWriteStartDone(int event, Event *e)
     }
 
   Lcollision:
-    int if_writers = (reinterpret_cast<uintptr_t>(info) == CACHE_ALLOW_MULTIPLE_WRITES);
+    int if_writers = f.allow_multiple_writers;
     if (!od) {
       if ((err = stripe->open_write(this, if_writers, cache_config_http_max_alts > 1 ? cache_config_http_max_alts : 0)) > 0) {
         goto Lfailure;

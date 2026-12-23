@@ -25,7 +25,9 @@
 
 #include "iocore/eventsystem/EventSystem.h"
 #include "iocore/cache/CacheDefs.h"
-#include "iocore/cache/HttpConfigAccessor.h"
+#include "iocore/cache/CacheAlternate.h"
+#include "iocore/cache/CacheReadPolicy.h"
+#include "iocore/cache/CacheStore.h"
 
 static constexpr ts::ModuleVersion CACHE_MODULE_VERSION(1, 0);
 
@@ -73,14 +75,7 @@ static_assert(RAM_HIT_COMPRESS_ZSTD == CACHE_COMPRESSION_ZSTD + 1);
 struct CacheVC;
 class CacheEvacuateDocVC;
 struct CacheDisk;
-class URL;
-class HTTPHdr;
-class HTTPInfo;
 struct CacheHostRecord;
-
-using CacheHTTPHdr  = HTTPHdr;
-using CacheURL      = URL;
-using CacheHTTPInfo = HTTPInfo;
 
 struct CacheProcessor : public Processor {
   CacheProcessor()
@@ -107,11 +102,28 @@ struct CacheProcessor : public Processor {
                  std::string_view hostname = std::string_view{});
   Action *scan(Continuation *cont, std::string_view hostname = std::string_view{}, int KB_per_second = SCAN_KB_PER_SECOND);
   Action *lookup(Continuation *cont, const HttpCacheKey *key, CacheFragType frag_type = CACHE_FRAG_TYPE_HTTP);
-  Action *open_read(Continuation *cont, const HttpCacheKey *key, CacheHTTPHdr *request, const HttpConfigAccessor *params,
+  Action *open_read(Continuation *cont, const HttpCacheKey *key, CacheReadPolicy *policy,
                     CacheFragType frag_type = CACHE_FRAG_TYPE_HTTP, const CacheHostRecord *volume_host_rec = nullptr);
-  Action *open_write(Continuation *cont, const HttpCacheKey *key, CacheHTTPInfo *old_info, time_t pin_in_cache = 0,
+  Action *open_write(Continuation *cont, const HttpCacheKey *key, CacheAlternateWrite const &write, time_t pin_in_cache = 0,
                      CacheFragType frag_type = CACHE_FRAG_TYPE_HTTP, const CacheHostRecord *volume_host_rec = nullptr);
   Action *remove(Continuation *cont, const HttpCacheKey *key, CacheFragType frag_type = CACHE_FRAG_TYPE_HTTP);
+
+  /** Set how the metadata of a fragment type's alternates is stored. Only types with a codec have alternates.
+
+      Call this before the cache starts. The codec must outlive the cache.
+   */
+  void set_alternate_codec(CacheFragType frag_type, CacheAlternateCodec const *codec);
+
+  /** Set where objects of a fragment type are stored, in place of the disk cache.
+
+      Nothing synchronizes this with operations on the type, which read the store from any thread. Call it before the cache
+      starts, or at least before the first operation. The disk cache still starts if it is configured, and IsCacheEnabled()
+      and IsCacheReady() are still about it.
+
+      @param[in] frag_type The type of the objects.
+      @param[in] store The store, which must outlive its use, or @c nullptr for the disk cache.
+   */
+  void set_store(CacheFragType frag_type, CacheStore *store);
 
   /** Mark physical disk/device/file as offline.
       All stripes for this device are disabled.
@@ -201,8 +213,22 @@ struct CacheVConnection : public VConnection {
   virtual int set_header(void *ptr, int len)        = 0;
   virtual int get_single_data(void **ptr, int *len) = 0;
 
-  virtual void set_http_info(CacheHTTPInfo *info)  = 0;
-  virtual void get_http_info(CacheHTTPInfo **info) = 0;
+  /** Set the metadata of the alternate being written. Call this before writing the body.
+
+      @param[in] alternate The metadata, which this takes over. Its key and size are set.
+      @param[in] is_empty Whether the metadata says that there is no body.
+   */
+  virtual void set_alternate(CacheAlternate alternate, bool is_empty) = 0;
+
+  /// The alternate being read or written. It becomes invalid when this is closed.
+  virtual CacheAlternate *get_alternate() = 0;
+
+  /// Whether this is a scan of the cache, rather than a read or a write of an object.
+  virtual bool
+  is_scan() const
+  {
+    return false;
+  }
 
   virtual bool    is_ram_cache_hit() const   = 0;
   virtual bool    set_pin_in_cache(time_t t) = 0;
