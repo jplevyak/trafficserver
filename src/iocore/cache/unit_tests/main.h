@@ -34,6 +34,8 @@
 #include <catch2/generators/catch_generators_range.hpp>
 
 #include "proxy/hdrs/HTTP.h"
+#include "proxy/http/HttpCache.h"
+#include "proxy/http/HttpTransactCache.h"
 #include "../P_CacheInternal.h"
 #include "../CacheVC.h"
 #include "CacheTestHandler.h"
@@ -299,6 +301,7 @@ private:
   MIOBuffer             *_read_buffer = nullptr;
   IOBufferReader        *_reader      = nullptr;
   MockHttpConfigAccessor params;
+  HttpReadPolicy         policy;
 };
 
 // Does the test use stored cache files, or initialize new files?

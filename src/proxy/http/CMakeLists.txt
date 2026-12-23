@@ -48,7 +48,7 @@ endif()
 target_link_libraries(
   http
   PUBLIC ts::inkevent ts::inkhostdb ts::proxy ts::tsutil ts::tscore
-  PRIVATE ts::http2 ts::http_remap ts::inkcache ts::inkutils ts::logging
+  PRIVATE ts::http2 ts::http_remap ts::httpcache ts::inkcache ts::inkutils ts::logging
 )
 
 if(TS_USE_QUIC OR TS_USE_QMUX)
@@ -59,6 +59,7 @@ if(BUILD_TESTING)
   add_subdirectory(unit_tests)
 endif()
 
+add_subdirectory(cache)
 add_subdirectory(remap)
 
 if(BUILD_TESTING)

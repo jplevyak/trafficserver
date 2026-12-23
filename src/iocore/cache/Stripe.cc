@@ -36,8 +36,6 @@
 #include <cstring>
 #include <memory>
 
-using CacheHTTPInfo = HTTPInfo;
-
 namespace
 {
 

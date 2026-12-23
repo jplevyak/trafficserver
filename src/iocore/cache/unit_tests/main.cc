@@ -145,6 +145,7 @@ struct EventProcessorListener : Catch::EventListenerBase {
     ink_assert(GLOBAL_DATA != nullptr);
 
     init_global_http_hooks();
+    http_cache_init();
 
     netProcessor.init();
     eventProcessor.start(THREADS);
@@ -253,7 +254,7 @@ HttpCacheKey
 generate_key(HTTPInfo &info)
 {
   HttpCacheKey key;
-  Cache::generate_key(&key, info.request_get()->url_get(), 1);
+  http_cache_generate_key(&key, info.request_get()->url_get(), true);
   return key;
 }
 
@@ -297,7 +298,7 @@ CacheWriteTest::do_io_write(size_t size)
   if (size == 0) {
     size = this->_size;
   }
-  this->vc->set_http_info(&this->info);
+  cache_set_http_info(this->vc, &this->info);
   this->vio = this->vc->do_io_write(this, size, this->_write_buffer->alloc_reader());
 }
 
@@ -309,13 +310,11 @@ CacheWriteTest::start_test(int /* event ATS_UNUSED */, void * /* e ATS_UNUSED */
   HttpCacheKey key;
   key = generate_key(this->info);
 
-  HTTPInfo *old_info = &this->old_info;
-  if (!old_info->valid()) {
-    old_info = nullptr;
-  }
+  auto const write =
+    this->old_info.valid() ? CacheAlternateWrite::update(http_alternate(this->old_info)) : CacheAlternateWrite::add();
 
   SET_HANDLER(&CacheWriteTest::write_event);
-  cacheProcessor.open_write(this, &key, old_info);
+  cacheProcessor.open_write(this, &key, write);
   return 0;
 }
 
@@ -371,8 +370,8 @@ CacheReadTest::do_io_read(size_t size)
   if (size == 0) {
     size = this->_size;
   }
-  this->vc->get_http_info(&this->read_http_info);
-  this->vio = this->vc->do_io_read(this, size, this->_read_buffer);
+  this->read_http_info = cache_http_info(this->vc);
+  this->vio            = this->vc->do_io_read(this, size, this->_read_buffer);
 }
 
 int
@@ -383,7 +382,8 @@ CacheReadTest::start_test(int /* event ATS_UNUSED */, void * /* e ATS_UNUSED */)
   key = generate_key(this->info);
 
   SET_HANDLER(&CacheReadTest::read_event);
-  cacheProcessor.open_read(this, &key, static_cast<CacheHTTPHdr *>(this->info.request_get()), &this->params);
+  policy.reset(this->info.request_get(), &this->params);
+  cacheProcessor.open_read(this, &key, &policy);
   return 0;
 }
 

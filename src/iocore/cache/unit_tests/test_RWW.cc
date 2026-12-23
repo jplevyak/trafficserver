@@ -627,7 +627,7 @@ private:
     {
       HttpCacheKey key = generate_key(info);
       SET_HANDLER(&CacheWriteTest::write_event);
-      cacheProcessor.open_write(this, &key, reinterpret_cast<CacheHTTPInfo *>(CACHE_ALLOW_MULTIPLE_WRITES));
+      cacheProcessor.open_write(this, &key, CacheAlternateWrite::add(true));
       return EVENT_DONE;
     }
   };
@@ -689,9 +689,8 @@ private:
       return;
     }
     if (event == CACHE_EVENT_OPEN_READ) {
-      CacheHTTPInfo *info   = nullptr;
-      CacheVC       *writer = _writers[_reads_done] ? _writers[_reads_done]->vc : nullptr;
-      _reader->vc->get_http_info(&info);
+      HTTPInfo *info   = cache_http_info(_reader->vc);
+      CacheVC  *writer = _writers[_reads_done] ? _writers[_reads_done]->vc : nullptr;
       CHECK(info->response_get()->value_get(ALTERNATE_NAME_FIELD) == select_alt_name);
       CHECK(_reader->vc->write_vc == writer);
       if (_reads_done == CACHED) {
