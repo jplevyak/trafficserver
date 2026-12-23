@@ -120,7 +120,10 @@ CacheAlternateVector::attach(CacheAlternateCodec const &codec, char *buf, int le
     void *alt = nullptr;
     int   tmp = codec.attach(buf, length - (buf - start), &alt);
     if (tmp < 0) {
-      ink_assert(!"CacheAlternateVector::attach: corrupt alternate");
+      Warning("CacheAlternateVector::attach: alternate %d, at byte %d of %d, is corrupt", xcount, static_cast<int>(buf - start),
+              length);
+      // The handles refer to the block, which owns what they refer to.
+      this->clear(false);
       return static_cast<uint32_t>(-1);
     }
     buf += tmp;
