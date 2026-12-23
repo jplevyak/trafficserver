@@ -1001,12 +1001,15 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
     if (!f.read_from_writer_called && has_alternates(frag_type)) {
       // don't want any writers while we are evacuating the vector
       if (!stripe->open_write(this, false, 1)) {
-        Doc     *doc1 = reinterpret_cast<Doc *>(first_buf->data());
-        uint32_t len  = this->load_alternates(write_vector, doc1);
-        ink_assert(len == doc1->hlen && write_vector->count() > 0);
-        write_vector->remove(alternate_index, true);
+        Doc       *doc1      = reinterpret_cast<Doc *>(first_buf->data());
+        bool const is_loaded = this->load_alternates(write_vector, doc1) == doc1->hlen;
+        ink_assert(is_loaded && write_vector->count() > 0);
+        // A vector that did not load may not have an alternate at this index.
+        if (is_loaded) {
+          write_vector->remove(alternate_index, true);
+        }
         // if the vector had one alternate, delete it's directory entry
-        if (len != doc1->hlen || !write_vector->count()) {
+        if (!is_loaded || !write_vector->count()) {
           // sometimes the delete fails when there is a race and another read
           // finds that the directory entry has been overwritten
           // (cannot assert on the return value)

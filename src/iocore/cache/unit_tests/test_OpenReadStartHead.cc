@@ -320,10 +320,9 @@ make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::funct
   return data;
 }
 
-/** An HTTP doc whose header block is all zeros, so CacheAlternateVector::attach() finds no alternate.
+/** An HTTP doc whose header block is all zeros and exactly one alternate long.
 
-    The block is exactly one alternate long. get_handles() only walks a block longer than that, and a longer zero block trips
-    its ink_assert on the first alternate in a debug build, so this is the longest bad block that fails without asserting.
+    CacheAlternateVector::attach() only walks a block longer than that, so it finds no alternate at all.
  */
 Ptr<IOBufferData>
 make_zero_vector_doc(CacheKey const &first_key)
@@ -362,6 +361,18 @@ make_missing_bodies_doc(CacheKey const &first_key)
   doc->total_len = 0;
   REQUIRE(alternates.marshal(doc->hdr(), hlen) == hlen);
   REQUIRE(CacheVC::unmarshal_alternates(doc, data));
+  return data;
+}
+
+/** An HTTP doc with a good alternate that matches TEST_URL, then a corrupt one. */
+Ptr<IOBufferData>
+make_corrupt_second_doc(CacheKey const &first_key)
+{
+  Ptr<IOBufferData> data = make_missing_bodies_doc(first_key);
+  Doc              *doc  = reinterpret_cast<Doc *>(data->data());
+  int const         len  = reinterpret_cast<HTTPCacheAlt *>(doc->hdr())->m_unmarshal_len;
+  REQUIRE(static_cast<uint32_t>(len) < doc->hlen);
+  reinterpret_cast<HTTPCacheAlt *>(doc->hdr() + len)->m_magic = CacheAltMagic::DEAD;
   return data;
 }
 
@@ -660,17 +671,17 @@ OpenReadStartHeadTest::add_cases()
     });
   }
 
-  // 2. The header block holds no alternate. The read fails and the entry goes, so a fresh copy can be stored and found.
-  // The stripe is free, so the entry is gone before the client is called back, and the client's own write of a fresh
-  // copy cannot find it. Case 3d covers a busy stripe, where the client is called back first.
-  {
+  // 2. The header block holds no alternate, or a corrupt one after a good one. The read fails and the entry goes, so a fresh copy
+  // can be stored and found. The stripe is free, so the entry is gone before the client is called back, and the client's own write
+  // of a fresh copy cannot find it. Case 3d covers a busy stripe, where the client is called back first.
+  for (auto make_doc : {make_zero_vector_doc, make_corrupt_second_doc}) {
     auto key     = std::make_shared<CacheKey>();
     auto reader  = std::make_shared<Reader *>();
     auto entry   = std::make_shared<Entry>();
     auto failure = std::make_shared<int64_t>();
     auto gauges  = std::make_shared<Gauges>();
     auto ret     = std::make_shared<int>(EVENT_CONT);
-    begin("2 bad vector, lock free");
+    begin(make_doc == make_zero_vector_doc ? "2 no alternate, lock free" : "2 corrupt alternate, lock free");
     then([=, this] {
       rand_CacheKey(key.get());
       *entry           = insert_entry(_stripe, *key, next_block());
@@ -678,7 +689,7 @@ OpenReadStartHeadTest::add_cases()
       (*reader)->watch = key.get();
       *failure         = read_failures();
       *gauges          = read_gauges(_stripe);
-      *ret             = start_head(*reader, *key, *entry, make_zero_vector_doc(*key));
+      *ret             = start_head(*reader, *key, *entry, make_doc(*key));
       // start_head returned EVENT_DONE and the gauges show the VC already freed, as 3c also checks.
       EXPECT(*ret == EVENT_DONE);
       EXPECT(read_gauges(_stripe) == *gauges);

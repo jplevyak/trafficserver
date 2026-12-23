@@ -57,7 +57,8 @@ struct CacheAlternateVector {
   int marshal(char *buf, int length) const;
 
   /** Replace the alternates with those in an unmarshalled block, without copying them.
-      @return The length of the block used. If it is not @a length the block is corrupt.
+      @return The length of the block used. If it is not @a length the block is corrupt. It is -1, and the vector is empty,
+      if an alternate is corrupt.
    */
   uint32_t attach(CacheAlternateCodec const &codec, char *buf, int length, RefCountObj *block_ptr = nullptr);
 
