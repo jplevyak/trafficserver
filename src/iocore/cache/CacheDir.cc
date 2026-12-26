@@ -104,6 +104,7 @@ OpenDir::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
   cont->od           = od;
   cont->write_vector = &od->vector;
   bucket[b].push(od);
+  occupancy[index_of(cont->first_key)].fetch_add(1, std::memory_order_release);
   return 1;
 }
 
@@ -117,6 +118,7 @@ OpenDir::close_write(CacheVC *cont)
     unsigned int h = cont->first_key.slice32(0);
     int          b = h % OPEN_DIR_BUCKETS;
     bucket[b].remove(cont->od);
+    occupancy[index_of(cont->first_key)].fetch_sub(1, std::memory_order_release);
     cont->od->vector.clear();
     THREAD_FREE(cont->od, openDirEntryAllocator, cont->mutex->thread_holding);
   }
@@ -201,10 +203,13 @@ Directory::init_segment(int s, Stripe *stripe)
     }
   }
 
+  Change change{this->versions[s]};
   this->header->freelist[s] = 0;
   Dir *seg                  = this->get_segment(s);
   int  l, b;
-  memset(static_cast<void *>(seg), 0, SIZEOF_DIR * DIR_DEPTH * this->buckets);
+  for (int64_t i = 0; i < this->buckets * DIR_DEPTH; i++) {
+    dir_clear(dir_in_seg(seg, i));
+  }
   for (l = 1; l < DIR_DEPTH; l++) {
     for (b = 0; b < this->buckets; b++) {
       Dir *bucket = dir_bucket(b, seg);
@@ -545,6 +550,33 @@ Lagain:
   return 0;
 }
 
+bool
+Directory::may_contain(const CacheKey *key) const
+{
+  // Chains are rarely longer than a few entries. One read while it changes can be of any length, or loop.
+  constexpr int MAX_STEPS = 64;
+
+  const Dir     *seg  = this->get_segment(key->slice32(0) % this->segments);
+  int64_t const  rows = this->buckets * DIR_DEPTH;
+  uint16_t const tag  = DIR_MASK_TAG(key->slice32(2));
+  const Dir     *e    = dir_bucket(key->slice32(1) % this->buckets, seg);
+
+  for (int i = 0; i < MAX_STEPS; i++) {
+    if (DIR_MASK_TAG(dir_load_word(e, 2)) == tag) {
+      return true;
+    }
+    uint16_t const next = dir_load_word(e, 3);
+    if (next == 0) {
+      return false;
+    }
+    if (next >= rows) {
+      return true;
+    }
+    e = dir_from_offset(next, seg);
+  }
+  return true;
+}
+
 int
 Directory::insert(const CacheKey *key, StripeSM *stripe, const Dir *to_part)
 {
@@ -552,9 +584,10 @@ Directory::insert(const CacheKey *key, StripeSM *stripe, const Dir *to_part)
   int s  = key->slice32(0) % this->segments, l;
   int bi = key->slice32(1) % this->buckets;
   ink_assert(dir_approx_size(to_part) <= MAX_FRAG_SIZE + sizeof(Doc));
-  Dir *seg = this->get_segment(s);
-  Dir *e   = nullptr;
-  Dir *b   = dir_bucket(bi, seg);
+  Change change{this->versions[s]};
+  Dir   *seg = this->get_segment(s);
+  Dir   *e   = nullptr;
+  Dir   *b   = dir_bucket(bi, seg);
 #if defined(DEBUG) && defined(DO_CHECK_DIR_FAST)
   unsigned int t   = DIR_MASK_TAG(key->slice32(2));
   Dir         *col = b;
@@ -627,8 +660,9 @@ int
 Directory::overwrite(const CacheKey *key, StripeSM *stripe, const Dir *dir, const Dir *overwrite, bool must_overwrite)
 {
   ink_assert(stripe->mutex->thread_holding == this_ethread());
-  int          s   = key->slice32(0) % this->segments, l;
-  int          bi  = key->slice32(1) % this->buckets;
+  int          s  = key->slice32(0) % this->segments, l;
+  int          bi = key->slice32(1) % this->buckets;
+  Change       change{this->versions[s]};
   Dir         *seg = this->get_segment(s);
   Dir         *e   = nullptr;
   Dir         *b   = dir_bucket(bi, seg);

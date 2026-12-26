@@ -159,7 +159,14 @@ public:
   int           close_write(CacheVC *cont);
   int           begin_read(CacheVC *cont) const;
   OpenDirEntry *open_read(const CryptoHash *key) const;
-  int           close_read(CacheVC *cont) const;
+
+  /** Whether there is certainly nothing to read for @a key: no entry in the directory, and no writer.
+
+      Needs no lock, so a miss does not wait for the stripe. If this is @c false then find out with the lock: there may be an
+      object, or the stripe may have been changing.
+   */
+  bool is_absent(const CacheKey *key) const;
+  int  close_read(CacheVC *cont) const;
 
   int clear_dir_aio();
   int clear_dir();
@@ -323,6 +330,18 @@ inline OpenDirEntry *
 StripeSM::open_read(const CryptoHash *key) const
 {
   return open_dir.open_read(key);
+}
+
+inline bool
+StripeSM::is_absent(const CacheKey *key) const
+{
+  std::atomic<uint32_t> const &version = directory.versions[key->slice32(0) % directory.segments].value;
+  uint32_t const               before  = version.load(std::memory_order_acquire);
+
+  // A writer adds the entry before it leaves the open directory. So look for the writer between the loads of the version:
+  // if it left before that, then either its entry is seen or the version is different.
+  return (before & 1) == 0 && !open_dir.may_be_open(*key) && !directory.may_contain(key) &&
+         version.load(std::memory_order_relaxed) == before;
 }
 
 inline int

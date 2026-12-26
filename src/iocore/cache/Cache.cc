@@ -325,6 +325,16 @@ Cache::close()
   return -1;
 }
 
+/// Tell the client that there is nothing to read, when no CacheVC was needed to find that out.
+static Action *
+fail_open_read(Continuation *cont, StripeSM *stripe)
+{
+  ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+  cont->handleEvent(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
+  return ACTION_RESULT_DONE;
+}
+
 Action *
 Cache::lookup(Continuation *cont, const CacheKey *key, CacheFragType type, std::string_view hostname) const
 {
@@ -362,7 +372,11 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
   }
   ink_assert(caches[type] == this);
 
-  StripeSM     *stripe = key_to_stripe(key, hostname);
+  StripeSM *stripe = key_to_stripe(key, hostname);
+  if (stripe->is_absent(key)) {
+    return fail_open_read(cont, stripe);
+  }
+
   Dir           result;
   const Dir    *last_collision = nullptr;
   ProxyMutex   *mutex          = cont->mutex.get();
@@ -408,10 +422,7 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
 Lmiss:
   ts::Metrics::Gauge::decrement(cache_rsb.status[static_cast<int>(CacheOpType::Read)].active);
   ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].active);
-  ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  cont->handleEvent(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
-  return ACTION_RESULT_DONE;
+  return fail_open_read(cont, stripe);
 Lwriter:
   SET_CONTINUATION_HANDLER(c, &CacheVC::openReadFromWriter);
   if (c->handleEvent(EVENT_IMMEDIATE, nullptr) == EVENT_DONE) {
@@ -570,7 +581,11 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request,
   }
   ink_assert(caches[type] == this);
 
-  StripeSM     *stripe = key_to_stripe(key, hostname, volume_host_rec);
+  StripeSM *stripe = key_to_stripe(key, hostname, volume_host_rec);
+  if (stripe->is_absent(key)) {
+    return fail_open_read(cont, stripe);
+  }
+
   Dir           result;
   const Dir    *last_collision = nullptr;
   ProxyMutex   *mutex          = cont->mutex.get();
@@ -626,10 +641,7 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request,
 Lmiss:
   ts::Metrics::Gauge::decrement(cache_rsb.status[static_cast<int>(CacheOpType::Read)].active);
   ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].active);
-  ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  cont->handleEvent(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
-  return ACTION_RESULT_DONE;
+  return fail_open_read(cont, stripe);
 Lwriter:
   cont->handleEvent(CACHE_EVENT_OPEN_READ_RWW, nullptr);
   SET_CONTINUATION_HANDLER(c, &CacheVC::openReadFromWriter);

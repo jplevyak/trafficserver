@@ -450,6 +450,19 @@ insert_entry(StripeSM *stripe, CacheKey const &key, off_t block)
   return entry;
 }
 
+/** Insert an entry for key that is not valid, as if left from an earlier cycle. A read of it misses, but only finds that out
+    with the stripe lock. */
+void
+insert_stale_entry(StripeSM *stripe, CacheKey const &key)
+{
+  SCOPED_MUTEX_LOCK(lock, stripe->mutex, this_ethread());
+  Dir dir;
+  dir_set_offset(&dir, stripe->len / CACHE_BLOCK_SIZE - 1);
+  dir_set_phase(&dir, stripe->directory.header->phase);
+  REQUIRE(!stripe->dir_valid(&dir));
+  REQUIRE(stripe->directory.insert(&key, stripe, &dir));
+}
+
 /** The offset of the entry key probes to, or 0 if it finds none. */
 int64_t
 probe_offset(StripeSM *stripe, CacheKey const &key)
@@ -960,8 +973,9 @@ OpenReadStartHeadTest::add_cases()
         HttpCacheKey key;
         rand_CacheKey(&key.hash);
         StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key.hash, key.hostname);
-        *baseline        = read_gauges(stripe);
-        *reader          = new_reader(stripe);
+        insert_stale_entry(stripe, key.hash);
+        *baseline = read_gauges(stripe);
+        *reader   = new_reader(stripe);
         attempts->push_back(*reader);
         cacheProcessor.open_read(*reader, &key, _request.request_get(), &_params);
         // A busy stripe sends open_read down its retry path, which is part 6b; try again for the try-lock miss.
@@ -990,7 +1004,8 @@ OpenReadStartHeadTest::add_cases()
       HttpCacheKey key;
       rand_CacheKey(&key.hash);
       StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key.hash, key.hostname);
-      *holder          = std::make_unique<StripeLockHolder>(stripe->mutex.get());
+      insert_stale_entry(stripe, key.hash);
+      *holder = std::make_unique<StripeLockHolder>(stripe->mutex.get());
       REQUIRE((*holder)->held());
       *baseline               = read_gauges(stripe);
       *reader                 = new_reader(stripe);
@@ -1066,8 +1081,9 @@ OpenReadStartHeadTest::add_cases()
         CacheKey key;
         rand_CacheKey(&key);
         StripeSM *stripe = caches[CACHE_FRAG_TYPE_NONE]->key_to_stripe(&key, std::string_view{});
-        *baseline        = read_gauges(stripe);
-        *reader          = new_reader(stripe);
+        insert_stale_entry(stripe, key);
+        *baseline = read_gauges(stripe);
+        *reader   = new_reader(stripe);
         attempts->push_back(*reader);
         cacheProcessor.open_read(*reader, &key, CACHE_FRAG_TYPE_NONE);
         return (*reader)->calls == 1 || attempts->size() == 50;
@@ -1093,7 +1109,8 @@ OpenReadStartHeadTest::add_cases()
       CacheKey key;
       rand_CacheKey(&key);
       StripeSM *stripe = caches[CACHE_FRAG_TYPE_NONE]->key_to_stripe(&key, std::string_view{});
-      *holder          = std::make_unique<StripeLockHolder>(stripe->mutex.get());
+      insert_stale_entry(stripe, key);
+      *holder = std::make_unique<StripeLockHolder>(stripe->mutex.get());
       REQUIRE((*holder)->held());
       *baseline               = read_gauges(stripe);
       *reader                 = new_reader(stripe);
@@ -1339,14 +1356,55 @@ OpenReadStartHeadTest::add_cases()
     });
   }
 
-  // 11. Both alternates have lost their bodies. The read rewrites the header block without the one it chose, starts over,
+  // 12. With no entry for the key and no writer, a miss does not need the stripe lock, so it is reported at once while
+  // another thread has that.
+  enum class Operation { READ_HTTP, READ, LOOKUP };
+  struct MissCase {
+    char const *name;
+    Operation   operation;
+    int         event;
+  };
+  for (MissCase c : {
+         MissCase{"12a miss, stripe busy",           Operation::READ_HTTP, CACHE_EVENT_OPEN_READ_FAILED},
+         MissCase{"12b miss, stripe busy, not HTTP", Operation::READ,      CACHE_EVENT_OPEN_READ_FAILED},
+         MissCase{"12c lookup miss, stripe busy",    Operation::LOOKUP,    CACHE_EVENT_LOOKUP_FAILED   },
+  }) {
+    begin(c.name);
+    then([=, this] {
+      HttpCacheKey key;
+      rand_CacheKey(&key.hash);
+      auto const       op     = c.operation == Operation::LOOKUP ? CacheOpType::Lookup : CacheOpType::Read;
+      auto const       type   = c.operation == Operation::READ ? CACHE_FRAG_TYPE_NONE : CACHE_FRAG_TYPE_HTTP;
+      StripeSM        *stripe = caches[type]->key_to_stripe(&key.hash, key.hostname);
+      auto            &status = cache_rsb.status[static_cast<int>(op)];
+      StripeLockHolder holder(stripe->mutex.get());
+      REQUIRE(holder.held());
+      int64_t const active     = ts::Metrics::Gauge::load(status.active);
+      int64_t const failures   = ts::Metrics::Counter::load(status.failure);
+      int64_t const contention = ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention);
+      Reader       *reader     = new_reader(stripe);
+      Action       *action     = c.operation == Operation::READ_HTTP ?
+                                   cacheProcessor.open_read(reader, &key, _request.request_get(), &_params) :
+                                 c.operation == Operation::READ ? cacheProcessor.open_read(reader, &key.hash, type) :
+                                                                  cacheProcessor.lookup(reader, &key, type);
+      EXPECT(action == ACTION_RESULT_DONE);
+      EXPECT(reader->calls == 1);
+      EXPECT(reader->event == c.event);
+      EXPECT(reader->result == -ECACHE_NO_DOC);
+      EXPECT(ts::Metrics::Gauge::load(status.active) == active);
+      EXPECT(ts::Metrics::Counter::load(status.failure) == failures + 1);
+      EXPECT(ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention) == contention);
+    });
+  }
+
+  // 20. Both alternates have lost their bodies. The read rewrites the header block without the one it chose, starts over,
   // chooses the other, and with none left removes the entry. A plugin's selection hook sees each choice, never with the
   // stripe lock held. This case is last, as the hook stays installed.
   {
     auto key    = std::make_shared<CacheKey>();
     auto reader = std::make_shared<Reader *>();
     auto gauges = std::make_shared<Gauges>();
-    begin("11 missing bodies, selection hook");
+    begin("20 missing bodies, selection hook");
     then([=, this] {
       http_global_hooks->append(TS_HTTP_SELECT_ALT_HOOK, new INKContInternal(select_alt_hook, nullptr));
       rand_CacheKey(key.get());

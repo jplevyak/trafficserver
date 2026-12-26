@@ -32,8 +32,10 @@
 
 #include <ts/ats_probe.h>
 
+#include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <memory>
 #include <utility>
 
 class Stripe;
@@ -80,13 +82,13 @@ class CacheEvacuateDocVC;
 #define CHECK_DIR(_d) ((void)0)
 #endif
 
-#define dir_assign(_e, _x)   \
-  do {                       \
-    (_e)->w[0] = (_x)->w[0]; \
-    (_e)->w[1] = (_x)->w[1]; \
-    (_e)->w[2] = (_x)->w[2]; \
-    (_e)->w[3] = (_x)->w[3]; \
-    (_e)->w[4] = (_x)->w[4]; \
+#define dir_assign(_e, _x)               \
+  do {                                   \
+    dir_store_word((_e), 0, (_x)->w[0]); \
+    dir_store_word((_e), 1, (_x)->w[1]); \
+    dir_store_word((_e), 2, (_x)->w[2]); \
+    dir_store_word((_e), 3, (_x)->w[3]); \
+    dir_store_word((_e), 4, (_x)->w[4]); \
   } while (0)
 #define dir_assign_data(_e, _x)         \
   do {                                  \
@@ -95,19 +97,20 @@ class CacheEvacuateDocVC;
     dir_set_next(_e, next);             \
   } while (0)
 #define dir_is_empty(_e) (!dir_offset(_e))
-#define dir_clear(_e) \
-  do {                \
-    (_e)->w[0] = 0;   \
-    (_e)->w[1] = 0;   \
-    (_e)->w[2] = 0;   \
-    (_e)->w[3] = 0;   \
-    (_e)->w[4] = 0;   \
+#define dir_clear(_e)           \
+  do {                          \
+    dir_store_word((_e), 0, 0); \
+    dir_store_word((_e), 1, 0); \
+    dir_store_word((_e), 2, 0); \
+    dir_store_word((_e), 3, 0); \
+    dir_store_word((_e), 4, 0); \
   } while (0)
 #define dir_clean(_e) dir_set_offset(_e, 0)
 
 // OpenDir
 
-#define OPEN_DIR_BUCKETS 256
+#define OPEN_DIR_BUCKETS   256
+#define OPEN_DIR_OCCUPANCY 4096
 
 struct EvacuationBlock;
 
@@ -137,24 +140,47 @@ struct Dir {
   unsigned int offset_high : 16; // 8GB * 65k = 0.5PB (4)
 #else
   uint16_t w[5];
-  Dir() { dir_clear(this); }
+  inline Dir();
 #endif
 };
 
+/** Store a word of a directory entry.
+
+    StripeSM::is_absent() reads the entries of a stripe without its lock, so every store to one must be atomic. The release
+    pairs with the acquire of dir_load_word(): a reader that sees the new value also sees that the segment is being changed.
+ */
+inline void
+dir_store_word(Dir *e, int i, uint16_t value)
+{
+  __atomic_store_n(&e->w[i], value, __ATOMIC_RELEASE);
+}
+
+/// Load a word of an entry that another thread may be changing. The holder of the stripe lock can read entries directly.
+inline uint16_t
+dir_load_word(const Dir *e, int i)
+{
+  return __atomic_load_n(&e->w[i], __ATOMIC_ACQUIRE);
+}
+
+inline Dir::Dir()
+{
+  dir_clear(this);
+}
+
 #define dir_offset(_e) \
   ((int64_t)(((uint64_t)(_e)->w[0]) | (((uint64_t)((_e)->w[1] & 0xFF)) << 16) | (((uint64_t)(_e)->w[4]) << 24)))
-#define dir_set_offset(_e, _o)                                              \
-  do {                                                                      \
-    (_e)->w[0] = (uint16_t)_o;                                              \
-    (_e)->w[1] = (uint16_t)((((_o) >> 16) & 0xFF) | ((_e)->w[1] & 0xFF00)); \
-    (_e)->w[4] = (uint16_t)((_o) >> 24);                                    \
+#define dir_set_offset(_e, _o)                                                          \
+  do {                                                                                  \
+    dir_store_word((_e), 0, (uint16_t)_o);                                              \
+    dir_store_word((_e), 1, (uint16_t)((((_o) >> 16) & 0xFF) | ((_e)->w[1] & 0xFF00))); \
+    dir_store_word((_e), 4, (uint16_t)((_o) >> 24));                                    \
   } while (0)
 #define dir_bit(_e, _w, _b)         ((uint32_t)(((_e)->w[_w] >> (_b)) & 1))
-#define dir_set_bit(_e, _w, _b, _v) (_e)->w[_w] = (uint16_t)(((_e)->w[_w] & ~(1 << (_b))) | (((_v) ? 1 : 0) << (_b)))
+#define dir_set_bit(_e, _w, _b, _v) dir_store_word((_e), _w, (uint16_t)(((_e)->w[_w] & ~(1 << (_b))) | (((_v) ? 1 : 0) << (_b))))
 #define dir_big(_e)                 ((uint32_t)((((_e)->w[1]) >> 8) & 0x3))
-#define dir_set_big(_e, _v)         (_e)->w[1] = (uint16_t)(((_e)->w[1] & 0xFCFF) | (((uint16_t)(_v)) & 0x3) << 8)
+#define dir_set_big(_e, _v)         dir_store_word((_e), 1, (uint16_t)(((_e)->w[1] & 0xFCFF) | (((uint16_t)(_v)) & 0x3) << 8))
 #define dir_size(_e)                ((uint32_t)(((_e)->w[1]) >> 10))
-#define dir_set_size(_e, _v)        (_e)->w[1] = (uint16_t)(((_e)->w[1] & ((1 << 10) - 1)) | ((_v) << 10))
+#define dir_set_size(_e, _v)        dir_store_word((_e), 1, (uint16_t)(((_e)->w[1] & ((1 << 10) - 1)) | ((_v) << 10)))
 #define dir_set_approx_size(_e, _s)                     \
   do {                                                  \
     if ((_s) <= DIR_SIZE_WITH_BLOCK(0)) {               \
@@ -180,7 +206,7 @@ struct Dir {
         (_s <= DIR_SIZE_WITH_BLOCK(2) ? ROUND_TO(_s, DIR_BLOCK_SIZE(2)) : ROUND_TO(_s, DIR_BLOCK_SIZE(3)))))
 #define dir_tag(_e) ((uint32_t)((_e)->w[2] & ((1 << DIR_TAG_WIDTH) - 1)))
 #define dir_set_tag(_e, _t) \
-  (_e)->w[2] = (uint16_t)(((_e)->w[2] & ~((1 << DIR_TAG_WIDTH) - 1)) | ((_t) & ((1 << DIR_TAG_WIDTH) - 1)))
+  dir_store_word((_e), 2, (uint16_t)(((_e)->w[2] & ~((1 << DIR_TAG_WIDTH) - 1)) | ((_t) & ((1 << DIR_TAG_WIDTH) - 1))))
 #define dir_phase(_e)          dir_bit(_e, 2, 12)
 #define dir_set_phase(_e, _v)  dir_set_bit(_e, 2, 12, _v)
 #define dir_head(_e)           dir_bit(_e, 2, 13)
@@ -189,9 +215,9 @@ struct Dir {
 #define dir_set_pinned(_e, _v) dir_set_bit(_e, 2, 14, _v)
 // Bit 2:15 is unused.
 #define dir_next(_e)         (_e)->w[3]
-#define dir_set_next(_e, _o) (_e)->w[3] = (uint16_t)(_o)
+#define dir_set_next(_e, _o) dir_store_word((_e), 3, (uint16_t)(_o))
 #define dir_prev(_e)         (_e)->w[2]
-#define dir_set_prev(_e, _o) (_e)->w[2] = (uint16_t)(_o)
+#define dir_set_prev(_e, _o) dir_store_word((_e), 2, (uint16_t)(_o))
 
 // INKqa11166 - Cache can not store 2 HTTP alternates simultaneously.
 // To allow this, move the vector from the CacheVC to the OpenDirEntry.
@@ -227,6 +253,22 @@ struct OpenDirEntry {
 
 struct OpenDir {
   DLL<OpenDirEntry> bucket[OPEN_DIR_BUCKETS];
+
+  /// The number of entries whose key has each index_of() value. Changed with the stripe lock, read without.
+  std::atomic<uint32_t> occupancy[OPEN_DIR_OCCUPANCY]{};
+
+  static unsigned int
+  index_of(const CryptoHash &key)
+  {
+    return key.slice32(3) % OPEN_DIR_OCCUPANCY;
+  }
+
+  /// Whether an object can have writers. Needs no lock, and is @c true for some that have none.
+  bool
+  may_be_open(const CryptoHash &key) const
+  {
+    return occupancy[index_of(key)].load(std::memory_order_acquire) != 0;
+  }
 
   int           open_write(CacheVC *c, int allow_if_writers, int max_writers);
   int           close_write(CacheVC *c);
@@ -288,9 +330,54 @@ struct StripeHeaderFooter {
   uint16_t          freelist[1];
 };
 
+/** Counts the changes to a directory segment, so that it can be read without the stripe lock.
+
+    It is odd during a change. What was read is consistent if this was even before, and is the same after.
+ */
+struct alignas(64) SegmentVersion {
+  std::atomic<uint32_t> value{0};
+};
+
 class Directory
 {
 public:
+  /** Marks a segment as being changed, for as long as this exists. Needs the stripe lock.
+
+      These nest: the change ends with the outermost one.
+   */
+  class Change
+  {
+  public:
+    explicit Change(SegmentVersion &version) : _version(version.value), _before(_version.load(std::memory_order_relaxed))
+    {
+      if (_is_outermost()) {
+        _version.store(_before + 1, std::memory_order_relaxed);
+      }
+    }
+
+    ~Change()
+    {
+      if (_is_outermost()) {
+        _version.store(_before + 2, std::memory_order_release);
+      }
+    }
+
+    Change(const Change &)            = delete;
+    Change &operator=(const Change &) = delete;
+
+  private:
+    bool
+    _is_outermost() const
+    {
+      return (_before & 1) == 0;
+    }
+
+    std::atomic<uint32_t> &_version;
+    uint32_t const         _before;
+  };
+
+  std::unique_ptr<SegmentVersion[]> versions; ///< One for each segment. In memory only.
+
   char               *raw_dir{nullptr};
   Dir                *dir{};
   StripeHeaderFooter *header{};
@@ -322,7 +409,13 @@ public:
    */
   int max_bucket_depth() const;
 
-  int  probe(const CacheKey *, const StripeSM *, Dir *, const Dir **) const;
+  int probe(const CacheKey *, const StripeSM *, Dir *, const Dir **) const;
+  /** Whether the bucket of @a key can have an entry for it, going by the tags alone.
+
+      Needs no lock, but the answer only counts if the version of the segment shows that it did not change meanwhile. An
+      entry that is stale or for another key can make this @c true, as can a chain that is too long to follow.
+   */
+  bool may_contain(const CacheKey *key) const;
   int  insert(const CacheKey *key, StripeSM *stripe, const Dir *to_part);
   int  overwrite(const CacheKey *key, StripeSM *stripe, const Dir *to_part, const Dir *overwrite, bool must_overwrite = true);
   int  remove(const CacheKey *key, StripeSM *stripe, const Dir *del);
@@ -525,8 +618,9 @@ Directory::unlink_from_freelist(Dir *e, int s)
 inline Dir *
 Directory::delete_entry(Dir *e, Dir *p, int s)
 {
-  Dir *seg            = this->get_segment(s);
-  int  no             = dir_next(e);
+  Change change{this->versions[s]};
+  Dir   *seg          = this->get_segment(s);
+  int    no           = dir_next(e);
   this->header->dirty = 1;
   if (p) {
     unsigned int fo = this->header->freelist[s];

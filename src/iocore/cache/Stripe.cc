@@ -34,6 +34,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <memory>
 
 using CacheHTTPInfo = HTTPInfo;
 
@@ -175,7 +176,8 @@ Stripe::_init_directory(std::size_t directory_size, int header_size, int footer_
   this->directory.dir          = reinterpret_cast<Dir *>(this->directory.raw_dir + header_size);
   this->directory.header       = reinterpret_cast<StripeHeaderFooter *>(this->directory.raw_dir);
   std::size_t const footer_offset{directory_size - static_cast<std::size_t>(footer_size)};
-  this->directory.footer = reinterpret_cast<StripeHeaderFooter *>(this->directory.raw_dir + footer_offset);
+  this->directory.footer   = reinterpret_cast<StripeHeaderFooter *>(this->directory.raw_dir + footer_offset);
+  this->directory.versions = std::make_unique<SegmentVersion[]>(this->directory.segments);
 }
 
 // Gate the fast-restart attach: magic/version say the segment looks like a directory, but not that it is safe to follow.

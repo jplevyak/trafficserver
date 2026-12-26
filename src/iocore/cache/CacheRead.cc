@@ -1167,6 +1167,10 @@ CacheVC::openReadStartHead(int event, Event *e)
   if (_action.cancelled) {
     return free_CacheVC(this);
   }
+  // The first look, for a lookup or after the stripe was busy.
+  if (!buf && stripe->is_absent(&key)) {
+    goto Ldone;
+  }
   {
     STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
     if (!lock.is_locked()) {
