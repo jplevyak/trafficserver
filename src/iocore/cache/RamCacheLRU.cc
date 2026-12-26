@@ -49,7 +49,7 @@ struct RamCacheLRU : public RamCache {
   int64_t objects   = 0;
 
   // returns 1 on found/stored, 0 on not found/stored, if provided auxkey must match
-  int     get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey = 0) override;
+  int     get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey = 0, bool will_retry = false) override;
   int     put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy = false, uint64_t auxkey = 0) override;
   int     fixup(const CryptoHash *key, uint64_t old_auxkey, uint64_t new_auxkey) override;
   int64_t size() const override;
@@ -141,7 +141,7 @@ RamCacheLRU::init(int64_t abytes, StripeSM *astripe)
 }
 
 int
-RamCacheLRU::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey)
+RamCacheLRU::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey, bool will_retry)
 {
   if (!max_bytes) {
     return 0;
@@ -157,8 +157,10 @@ RamCacheLRU::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey)
     }
     if (!e) {
       DDbg(dbg_ctl_ram_cache, "get %X %" PRIu64 " MISS", key->slice32(3), auxkey);
-      ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
-      ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_misses);
+      if (!will_retry) {
+        ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
+        ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_misses);
+      }
       return 0;
     }
     lru.remove(e);

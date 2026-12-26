@@ -53,9 +53,9 @@ public:
   }
 
   int
-  get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey) override
+  get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey, bool will_retry) override
   {
-    return _parts.empty() ? 0 : _part_for(key).get(key, ret_data, auxkey);
+    return _parts.empty() ? 0 : _part_for(key).get(key, ret_data, auxkey, will_retry);
   }
 
   int

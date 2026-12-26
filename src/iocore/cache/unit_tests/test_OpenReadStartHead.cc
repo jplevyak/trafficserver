@@ -26,6 +26,7 @@
 #include "../P_CacheDir.h"
 #include "../P_CacheDoc.h"
 #include "../P_CacheInternal.h"
+#include "../RamCacheCLFUS.h"
 #include "api/HttpAPIHooks.h"
 #include "api/InkAPIInternal.h"
 #include "tscore/InkErrno.h"
@@ -308,9 +309,10 @@ init_doc(Ptr<IOBufferData> &data, CacheKey const &first_key, CacheKey const &key
 }
 
 /** A single fragment HTTP doc, unmarshalled as handleReadDone leaves it. A negative content_length sends no header. edit, if
-    set, changes the headers before they are marshalled. */
+    set, changes the headers before they are marshalled. If is_as_on_disk then they are left marshalled. */
 Ptr<IOBufferData>
-make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::function<void(HTTPInfo &)> const &edit = {})
+make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::function<void(HTTPInfo &)> const &edit = {},
+              bool is_as_on_disk = false)
 {
   CacheKey object_key;
   rand_CacheKey(&object_key);
@@ -332,7 +334,9 @@ make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::funct
   Doc              *doc  = init_doc(data, first_key, object_key, hlen);
   REQUIRE(info.marshal(doc->hdr(), hlen) == hlen);
   info.destroy();
-  REQUIRE(CacheVC::unmarshal_http_info(doc, data));
+  if (!is_as_on_disk) {
+    REQUIRE(CacheVC::unmarshal_http_info(doc, data));
+  }
   return data;
 }
 
@@ -1514,6 +1518,147 @@ OpenReadStartHeadTest::add_cases()
         found.insert(dir_offset(&dir));
       }
       EXPECT(found == expected);
+    });
+  }
+
+  // 14. A document in the RAM cache is read without the stripe lock, so while another thread has that. The rest of what is
+  // needed to know that is as before: with a writer, or if the document isn't there after all, the read waits for the lock.
+  enum class Ram { LRU, LRU_COPY, S3FIFO, S3FIFO_COPY, CLFUS, CLFUS_COPY, CLFUS_COMPRESSED };
+  enum class Stored { GOOD, BAD_HEADERS, LATE }; ///< LATE is once the read already waits.
+  struct RamHitCase {
+    char const *name;
+    Operation   operation;
+    Ram         ram;
+    Stored      stored;
+    bool        has_writer;
+    int         event; ///< What the client is told while the lock is held, or 0 if it has to wait.
+  };
+  constexpr bool HAS_WRITER = true, NO_WRITER = false;
+  for (RamHitCase c : {
+         RamHitCase{"14a RAM hit, stripe busy, LRU",      Operation::READ_HTTP, Ram::LRU,              Stored::GOOD,        NO_WRITER,
+                    CACHE_EVENT_OPEN_READ                                                                                                                    },
+         RamHitCase{"14b the same, LRU copy",             Operation::READ_HTTP, Ram::LRU_COPY,         Stored::GOOD,        NO_WRITER,  CACHE_EVENT_OPEN_READ},
+         RamHitCase{"14c the same, S3-FIFO",              Operation::READ_HTTP, Ram::S3FIFO,           Stored::GOOD,        NO_WRITER,  CACHE_EVENT_OPEN_READ},
+         RamHitCase{"14d the same, S3-FIFO copy",         Operation::READ_HTTP, Ram::S3FIFO_COPY,      Stored::GOOD,        NO_WRITER,
+                    CACHE_EVENT_OPEN_READ                                                                                                                    },
+         RamHitCase{"14e the same, CLFUS",                Operation::READ_HTTP, Ram::CLFUS,            Stored::GOOD,        NO_WRITER,  CACHE_EVENT_OPEN_READ},
+         RamHitCase{"14f the same, CLFUS copy",           Operation::READ_HTTP, Ram::CLFUS_COPY,       Stored::GOOD,        NO_WRITER,
+                    CACHE_EVENT_OPEN_READ                                                                                                                    },
+         RamHitCase{"14g the same, CLFUS compressed",     Operation::READ_HTTP, Ram::CLFUS_COMPRESSED, Stored::GOOD,        NO_WRITER,
+                    CACHE_EVENT_OPEN_READ                                                                                                                    },
+         RamHitCase{"14h RAM hit, stripe busy, not HTTP", Operation::READ,      Ram::LRU,              Stored::GOOD,        NO_WRITER,
+                    CACHE_EVENT_OPEN_READ                                                                                                                    },
+         RamHitCase{"14i RAM hit, stripe busy, lookup",   Operation::LOOKUP,    Ram::LRU,              Stored::GOOD,        NO_WRITER,  CACHE_EVENT_LOOKUP   },
+         RamHitCase{"14j RAM hit, with a writer",         Operation::READ_HTTP, Ram::LRU,              Stored::GOOD,        HAS_WRITER, 0                    },
+         RamHitCase{"14k RAM miss at first, LRU",         Operation::READ_HTTP, Ram::LRU,              Stored::LATE,        NO_WRITER,  0                    },
+         RamHitCase{"14l RAM miss at first, S3-FIFO",     Operation::READ_HTTP, Ram::S3FIFO,           Stored::LATE,        NO_WRITER,  0                    },
+         RamHitCase{"14m RAM miss at first, CLFUS",       Operation::READ_HTTP, Ram::CLFUS,            Stored::LATE,        NO_WRITER,  0                    },
+         RamHitCase{"14n bad headers, CLFUS compressed",  Operation::READ_HTTP, Ram::CLFUS_COMPRESSED, Stored::BAD_HEADERS,
+                    NO_WRITER,                                                                                                          0                    },
+  }) {
+    auto key    = std::make_shared<HttpCacheKey>();
+    auto reader = std::make_shared<Reader *>();
+    auto action = std::make_shared<Action *>(nullptr);
+    auto misses = std::make_shared<int64_t>(0);
+    auto saved  = std::make_shared<std::pair<RamCache *, int>>();
+    begin(c.name);
+    then([=, this] {
+      bool const is_copy =
+        c.ram == Ram::LRU_COPY || c.ram == Ram::S3FIFO_COPY || c.ram == Ram::CLFUS_COPY || c.ram == Ram::CLFUS_COMPRESSED;
+      bool const is_clfus = c.ram == Ram::CLFUS || c.ram == Ram::CLFUS_COPY || c.ram == Ram::CLFUS_COMPRESSED;
+      bool const is_lru   = c.ram == Ram::LRU || c.ram == Ram::LRU_COPY;
+      do {
+        rand_CacheKey(&key->hash);
+      } while (caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname) != _stripe);
+
+      // It is only replaced for this case, and kept, as the entries are not all freed.
+      static std::vector<RamCache *> &all = *new std::vector<RamCache *>;
+      *saved                              = {_stripe->ram_cache, cache_config_ram_cache_compress};
+      RamCache *ram_cache = all.emplace_back(is_clfus ? new_RamCacheCLFUS() : is_lru ? new_RamCacheLRU() : new_RamCacheS3FIFO());
+      ram_cache->init(1 << 20, _stripe);
+
+      Entry const       entry = insert_entry(_stripe, key->hash, next_block());
+      Ptr<IOBufferData> data  = make_http_doc(key->hash, -1, {}, is_copy);
+      Doc              *doc   = reinterpret_cast<Doc *>(data->data());
+      if (c.stored == Stored::BAD_HEADERS) {
+        doc->hlen = sizeof(HTTPCacheAlt) / 2;
+      }
+      if (c.operation == Operation::READ) {
+        doc->doc_type = CACHE_FRAG_TYPE_NONE;
+      }
+      auto put = [=] {
+        // The second is for the seen filter.
+        for (int i = 0; i < 2; ++i) {
+          ram_cache->put(&key->hash, data.get(), doc->len, is_copy, dir_offset(&entry.dir));
+        }
+      };
+      if (c.stored != Stored::LATE) {
+        put();
+      }
+      // What this does is only for a cache that has this set from the start, so it isn't for init().
+      cache_config_ram_cache_compress = is_copy ? CACHE_COMPRESSION_FASTLZ : CACHE_COMPRESSION_NONE;
+      if (c.ram == Ram::CLFUS_COMPRESSED) {
+        // A pass stops at the last entry without compressing it.
+        CacheKey other;
+        rand_CacheKey(&other);
+        for (int i = 0; i < 2; ++i) {
+          ram_cache->put(&other, data.get(), doc->len, is_copy, 1);
+        }
+        static_cast<RamCacheCLFUS *>(ram_cache)->compress_entries(this_ethread());
+        Ptr<IOBufferData> check;
+        EXPECT(ram_cache->get(&key->hash, &check, dir_offset(&entry.dir)) == RAM_HIT_COMPRESS_FASTLZ);
+      }
+      {
+        SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
+        _stripe->ram_cache = ram_cache;
+      }
+      if (c.has_writer) {
+        ++_stripe->open_dir.occupancy[OpenDir::index_of(key->hash)];
+      }
+
+      StripeLockHolder holder(_stripe->mutex.get());
+      REQUIRE(holder.held());
+      int64_t const hits       = ts::Metrics::Counter::load(cache_rsb.ram_cache_hits);
+      int64_t const contention = ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention);
+      *misses                  = ts::Metrics::Counter::load(cache_rsb.ram_cache_misses);
+      *reader                  = new_reader(_stripe, -1);
+      *action                  = c.operation == Operation::READ_HTTP ?
+                                   cacheProcessor.open_read(*reader, key.get(), _request.request_get(), &_params) :
+                                 c.operation == Operation::READ ? cacheProcessor.open_read(*reader, &key->hash, CACHE_FRAG_TYPE_HTTP) :
+                                                                  cacheProcessor.lookup(*reader, key.get(), CACHE_FRAG_TYPE_HTTP);
+      if (c.event != 0) {
+        EXPECT((*reader)->calls == 1);
+        EXPECT((*reader)->event == c.event);
+        EXPECT(*action == ACTION_RESULT_DONE);
+        EXPECT(ts::Metrics::Counter::load(cache_rsb.ram_cache_hits) == hits + 1);
+        EXPECT(ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention) == contention);
+      } else {
+        EXPECT((*reader)->calls == 0);
+        EXPECT(*action != ACTION_RESULT_DONE);
+      }
+      // It is looked for again with the lock, so it isn't a miss yet.
+      EXPECT(ts::Metrics::Counter::load(cache_rsb.ram_cache_misses) == *misses);
+      if (c.stored == Stored::LATE) {
+        put();
+      }
+      if (c.has_writer) {
+        --_stripe->open_dir.occupancy[OpenDir::index_of(key->hash)];
+      }
+    });
+    wait_for([=] { return (*reader)->calls > 0; }, "the read to end");
+    then([=, this] {
+      EXPECT((*reader)->calls == 1);
+      EXPECT(!(*reader)->held_here);
+      if (c.stored != Stored::BAD_HEADERS) {
+        EXPECT((*reader)->event == (c.operation == Operation::LOOKUP ? CACHE_EVENT_LOOKUP : CACHE_EVENT_OPEN_READ));
+        EXPECT((c.operation == Operation::LOOKUP || (*reader)->from_memory == 1));
+      } else {
+        EXPECT((*reader)->event == CACHE_EVENT_OPEN_READ_FAILED);
+        EXPECT(probe_offset(_stripe, key->hash) == 0);
+      }
+      SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
+      _stripe->ram_cache              = saved->first;
+      cache_config_ram_cache_compress = saved->second;
     });
   }
 

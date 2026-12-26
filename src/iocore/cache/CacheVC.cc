@@ -351,6 +351,16 @@ CacheVC::unmarshal_http_info(Doc *doc, Ptr<IOBufferData> &buf)
   return true;
 }
 
+static uint32_t
+sum_of(Doc *doc)
+{
+  uint32_t checksum = 0;
+  for (char *b = doc->hdr(); b < reinterpret_cast<char *>(doc) + doc->len; b++) {
+    checksum += *b;
+  }
+  return checksum;
+}
+
 // [amc] I think this is where all disk reads from cache funnel through here.
 int
 CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
@@ -421,10 +431,7 @@ CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
       int okay = 1;
       if (cache_config_enable_checksum && doc->checksum != DOC_NO_CHECKSUM) {
         // verify that the checksum matches
-        uint32_t checksum = 0;
-        for (char *b = doc->hdr(); b < reinterpret_cast<char *>(doc) + doc->len; b++) {
-          checksum += *b;
-        }
+        uint32_t checksum = sum_of(doc);
         ink_assert(checksum == doc->checksum);
         if (checksum != doc->checksum) {
           Note("cache: checksum error for [%" PRIu64 " %" PRIu64 "] len %d, hlen %d, disk %s, offset %" PRIu64 " size %zu",
@@ -562,6 +569,33 @@ CacheVC::load_from_ram_cache()
   int     ram_hit_state = this->stripe->ram_cache->get(read_key, &this->buf, static_cast<uint64_t>(o));
   f.compressed_in_ram   = (ram_hit_state > RAM_HIT_COMPRESS_NONE) ? 1 : 0;
   return ram_hit_state >= RAM_HIT_COMPRESS_NONE;
+}
+
+bool
+CacheVC::load_from_ram_cache_unlocked(Dir const &found)
+{
+  int const state = stripe->ram_cache->get(&key, &buf, static_cast<uint64_t>(dir_offset(&found)), true);
+  if (state < RAM_HIT_COMPRESS_NONE) {
+    return false;
+  }
+  dir = first_dir      = found;
+  doc_pos              = 0;
+  read_key             = &key;
+  io.aiocb.aio_nbytes  = dir_approx_size(&dir);
+  io.aio_result        = io.aiocb.aio_nbytes;
+  f.doc_from_ram_cache = true;
+  f.compressed_in_ram  = state > RAM_HIT_COMPRESS_NONE;
+  f.found_unlocked     = true;
+
+  // With compression the RAM cache keeps the headers as they are on disk, and this has its own copy of them to decode.
+  Doc *doc = reinterpret_cast<Doc *>(buf->data());
+  if (cache_config_ram_cache_compress && doc->doc_type == CACHE_FRAG_TYPE_HTTP && doc->hlen) {
+    if ((cache_config_enable_checksum && doc->checksum != DOC_NO_CHECKSUM && sum_of(doc) != doc->checksum) ||
+        !unmarshal_http_info(doc, buf)) {
+      doc->magic = DOC_CORRUPT;
+    }
+  }
+  return true;
 }
 
 bool

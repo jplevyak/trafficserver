@@ -30,6 +30,12 @@ that each has at least 32 megabytes. The parts all use the algorithm chosen by
 :ts:cv:`proxy.config.cache.ram_cache.algorithm`, and an object only competes for
 space with the others in its part.
 
+The first document of an object is read from the RAM cache without the stripe
+lock, if the directory shows without it that the document is there and that
+nothing is writing the object. Anything else, such as a document that is not in
+the RAM cache or is about to be overwritten, takes the stripe lock, as do the
+later fragments of large objects.
+
 New RAM Cache Algorithm (CLFUS)
 ===============================
 

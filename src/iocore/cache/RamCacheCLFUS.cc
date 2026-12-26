@@ -421,7 +421,7 @@ RamCacheCLFUS::_find(const CryptoHash *key, uint64_t auxkey) const
 }
 
 int
-RamCacheCLFUS::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey)
+RamCacheCLFUS::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey, bool will_retry)
 {
   if (!this->_max_bytes) {
     return 0;
@@ -437,6 +437,9 @@ RamCacheCLFUS::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey
     RamCacheCLFUSEntry *e = this->_find(key, auxkey);
     if (!e) {
       DDbg(dbg_ctl_ram_cache, "get %X %" PRId64 " MISS", key->slice32(3), auxkey);
+      goto Lmiss;
+    }
+    if (e->flag_bits.lru && will_retry) {
       goto Lmiss;
     }
     this->_move_compressed(e);
@@ -505,8 +508,10 @@ Lhit:
   DDbg(dbg_ctl_ram_cache, "get %X %" PRId64 " len %u HIT", key->slice32(3), auxkey, len);
   return RAM_HIT_COMPRESS_NONE + type;
 Lmiss:
-  ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_misses);
+  if (!will_retry) {
+    ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
+    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_misses);
+  }
   return 0;
 }
 

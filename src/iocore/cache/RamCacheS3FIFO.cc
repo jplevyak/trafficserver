@@ -70,7 +70,7 @@ struct RamCacheS3FIFOEntry {
 };
 
 struct RamCacheS3FIFO : public RamCache {
-  int     get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey = 0) override;
+  int     get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey = 0, bool will_retry = false) override;
   int     put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy = false, uint64_t auxkey = 0) override;
   int     fixup(const CryptoHash *key, uint64_t old_auxkey, uint64_t new_auxkey) override;
   int64_t size() const override;
@@ -324,7 +324,7 @@ RamCacheS3FIFO::_evict()
 }
 
 int
-RamCacheS3FIFO::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey)
+RamCacheS3FIFO::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey, bool will_retry)
 {
   if (!_max_bytes) {
     return 0;
@@ -336,8 +336,10 @@ RamCacheS3FIFO::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxke
     std::lock_guard      lock{_mutex};
     RamCacheS3FIFOEntry *e = _lookup(key, auxkey);
     if (!e || e->seg == SEG_GHOST) {
-      ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
-      ts::Metrics::Counter::increment(_stripe->cache_vol->vol_rsb.ram_cache_misses);
+      if (!will_retry) {
+        ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
+        ts::Metrics::Counter::increment(_stripe->cache_vol->vol_rsb.ram_cache_misses);
+      }
       return 0;
     }
     if (e->freq < FREQ_MAX) {

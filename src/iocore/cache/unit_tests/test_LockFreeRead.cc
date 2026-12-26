@@ -53,6 +53,7 @@ struct TestStripe {
     sm.clear_dir();
     // Makes the entries from entry() valid, and those from stale_entry() not.
     sm.directory.header->agg_pos = sm.directory.header->write_pos += 1024;
+    sm.publish_position();
     REQUIRE(sm.directory.segments == 1);
   }
 
@@ -90,6 +91,13 @@ key_for(TestStripe const &stripe, uint32_t bucket, uint32_t tag, uint32_t writer
   key.u32[2] = tag;
   key.u32[3] = writer_index;
   return key;
+}
+
+bool
+is_absent(StripeSM const &stripe, CacheKey const &key)
+{
+  Dir found;
+  return stripe.look_up(&key, &found) == Presence::ABSENT;
 }
 
 /// Something that can have an object open for writing.
@@ -131,14 +139,14 @@ TEST_CASE("A key with nothing stored or being written is absent")
   Dir const      entry{stripe.entry()};
   SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
 
-  REQUIRE(sm.is_absent(&key));
+  REQUIRE(is_absent(sm, key));
 
   SECTION("until it has an entry, and after that is removed")
   {
     dir.insert(&key, &sm, &entry);
-    CHECK(!sm.is_absent(&key));
+    CHECK(!is_absent(sm, key));
     dir.remove(&key, &sm, &entry);
-    CHECK(sm.is_absent(&key));
+    CHECK(is_absent(sm, key));
   }
 
   SECTION("unless its entry is far along the chain")
@@ -147,9 +155,9 @@ TEST_CASE("A key with nothing stored or being written is absent")
       CacheKey const other = key_for(stripe, 3, 0x200 + i);
       dir.insert(&other, &sm, &entry);
     }
-    CHECK(sm.is_absent(&key));
+    CHECK(is_absent(sm, key));
     dir.insert(&key, &sm, &entry);
-    CHECK(!sm.is_absent(&key));
+    CHECK(!is_absent(sm, key));
   }
 
   SECTION("while there are entries in other buckets and with other tags")
@@ -158,7 +166,7 @@ TEST_CASE("A key with nothing stored or being written is absent")
     CacheKey const other_tag    = key_for(stripe, 3, 0x124);
     dir.insert(&other_bucket, &sm, &entry);
     dir.insert(&other_tag, &sm, &entry);
-    CHECK(sm.is_absent(&key));
+    CHECK(is_absent(sm, key));
   }
 
   SECTION("unless a stale entry could be for it, as the lock is needed to know that it is stale")
@@ -166,28 +174,28 @@ TEST_CASE("A key with nothing stored or being written is absent")
     Dir const stale{stripe.stale_entry()};
     REQUIRE(!sm.dir_valid(&stale));
     dir.insert(&key, &sm, &stale);
-    CHECK(!sm.is_absent(&key));
+    CHECK(!is_absent(sm, key));
     dir.cleanup(&sm);
-    CHECK(sm.is_absent(&key));
+    CHECK(is_absent(sm, key));
   }
 
   SECTION("unless it is being written, until the last writer is done")
   {
     Writer first{sm, key}, second{sm, key};
     first.open();
-    CHECK(!sm.is_absent(&key));
+    CHECK(!is_absent(sm, key));
     second.open();
     first.close();
-    CHECK(!sm.is_absent(&key));
+    CHECK(!is_absent(sm, key));
     second.close();
-    CHECK(sm.is_absent(&key));
+    CHECK(is_absent(sm, key));
   }
 
   SECTION("whatever is being written, if that is counted elsewhere")
   {
     Writer writer{sm, key_for(stripe, 3, 0x123, 8)};
     writer.open();
-    CHECK(sm.is_absent(&key));
+    CHECK(is_absent(sm, key));
     writer.close();
   }
 
@@ -195,14 +203,14 @@ TEST_CASE("A key with nothing stored or being written is absent")
   {
     {
       Directory::Change outer{dir.versions[0]};
-      CHECK(!sm.is_absent(&key));
+      CHECK(!is_absent(sm, key));
       {
         Directory::Change inner{dir.versions[0]};
-        CHECK(!sm.is_absent(&key));
+        CHECK(!is_absent(sm, key));
       }
-      CHECK(!sm.is_absent(&key));
+      CHECK(!is_absent(sm, key));
     }
-    CHECK(sm.is_absent(&key));
+    CHECK(is_absent(sm, key));
   }
 
   SECTION("unless the chain can not be followed")
@@ -221,7 +229,7 @@ TEST_CASE("A key with nothing stored or being written is absent")
     CAPTURE(next);
     REQUIRE(next <= UINT16_MAX);
     dir_set_next(last, next);
-    CHECK(!sm.is_absent(&key));
+    CHECK(!is_absent(sm, key));
     dir_set_next(last, 0);
   }
 }
@@ -268,9 +276,9 @@ TEST_CASE("What can be read is never absent while the directory changes")
       int64_t my_wrong = 0, my_hidden = 0, my_missing = 0, my_tries = 0;
       while (!is_done.load(std::memory_order_relaxed)) {
         for (uint32_t b = 0; b < BUCKETS; ++b) {
-          my_wrong   += sm.is_absent(&stable[b]);
-          my_hidden  += sm.is_absent(&rewritten[b]);
-          my_missing += sm.is_absent(&missing[b]);
+          my_wrong   += is_absent(sm, stable[b]);
+          my_hidden  += is_absent(sm, rewritten[b]);
+          my_missing += is_absent(sm, missing[b]);
           ++my_tries;
         }
       }
@@ -327,4 +335,162 @@ TEST_CASE("What can be read is never absent while the directory changes")
   CHECK(hidden == 0);
   // It has to work while there are changes, not only be safe.
   CHECK(found_missing > 0);
+}
+
+TEST_CASE("An object is found if its entry is certainly valid")
+{
+  constexpr int64_t AGG_BLOCKS = AGG_SIZE / CACHE_BLOCK_SIZE;
+  constexpr int64_t WRITTEN    = 1000; ///< The block that the write position is at.
+
+  struct EntryCase {
+    char const *description;
+    int64_t     block;    ///< Where the document is.
+    bool        is_older; ///< Whether it was written before the last time that the stripe was full.
+    Presence    presence;
+  };
+  constexpr bool IS_OLDER = true, IS_NEWER = false;
+  auto const     test  = GENERATE(values<EntryCase>({
+    {"the first document",                     0,                        IS_NEWER, Presence::FOUND  },
+    {"the last document written",              WRITTEN - 1,              IS_NEWER, Presence::FOUND  },
+    {"newer than what was written",            WRITTEN,                  IS_NEWER, Presence::UNKNOWN},
+    {"overwritten",                            WRITTEN - 1,              IS_OLDER, Presence::UNKNOWN},
+    {"next to be overwritten",                 WRITTEN,                  IS_OLDER, Presence::UNKNOWN},
+    {"the last that can be overwritten soon",  WRITTEN + AGG_BLOCKS - 1, IS_OLDER, Presence::UNKNOWN},
+    {"the first that is not overwritten soon", WRITTEN + AGG_BLOCKS,     IS_OLDER, Presence::FOUND  },
+  }));
+  bool const     phase = GENERATE(false, true);
+  CAPTURE(test.description, phase);
+
+  TestStripe stripe;
+  StripeSM  &sm = stripe.sm;
+  SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+  sm.directory.header->phase   = phase;
+  sm.directory.header->agg_pos = sm.directory.header->write_pos = sm.start + WRITTEN * CACHE_BLOCK_SIZE;
+  sm.publish_position();
+
+  CacheKey const key   = key_for(stripe, 3, 0x123, 7);
+  Dir            entry = stripe.entry(test.block + 1);
+  dir_set_phase(&entry, test.is_older != phase);
+  dir_set_approx_size(&entry, 100000);
+  sm.directory.insert(&key, &sm, &entry);
+
+  Dir found;
+  REQUIRE(sm.look_up(&key, &found) == test.presence);
+  if (test.presence == Presence::FOUND) {
+    CHECK(sm.dir_agg_valid(&found));
+    CHECK(dir_offset(&found) == test.block + 1);
+    CHECK(dir_phase(&found) == dir_phase(&entry));
+    CHECK(dir_approx_size(&found) == dir_approx_size(&entry));
+
+    Writer writer{sm, key};
+    writer.open();
+    CHECK(sm.look_up(&key, &found) == Presence::UNKNOWN);
+    writer.close();
+    CHECK(sm.look_up(&key, &found) == Presence::FOUND);
+  }
+}
+
+// Each state of the directory has its own offset for the key, or has none after the stripe wraps around. What a reader finds
+// has to be from a state that there was during the call.
+TEST_CASE("What is found was there during the call")
+{
+  constexpr int  READERS  = 4;
+  constexpr auto DURATION = std::chrono::seconds(3);
+  constexpr int  WRAP     = 16; ///< The stripe wraps around once in this many states.
+
+  TestStripe     stripe;
+  StripeSM      &sm     = stripe.sm;
+  Directory     &dir    = sm.directory;
+  CacheKey const key    = key_for(stripe, 0, 0x100, 1);
+  int64_t const  blocks = (sm.skip + sm.len - sm.start) / CACHE_BLOCK_SIZE - 1;
+  REQUIRE(blocks > 1 << 16); // so that it takes more than one word of the entry
+  auto offset_in = [=](int64_t state) -> int64_t { return state % WRAP == 0 ? 0 : 1 + state * 7919 % (blocks - 1); };
+
+  std::atomic<bool>    is_done{false};
+  std::atomic<int64_t> begun{0}, done{0}; ///< The latest state that there may be, and that there is.
+  std::atomic<int64_t> wrong{0}, found{0}, absent{0}, wrong_absent{0};
+
+  auto set_position = [&](off_t block) {
+    dir.header->agg_pos = dir.header->write_pos = sm.start + block * CACHE_BLOCK_SIZE;
+    sm.publish_position();
+  };
+  {
+    SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+    set_position(blocks);
+  }
+
+  std::vector<std::thread> readers;
+  for (int i = 0; i < READERS; ++i) {
+    readers.emplace_back([&] {
+      int64_t my_wrong = 0, my_found = 0, my_absent = 0, my_wrong_absent = 0;
+      while (!is_done.load(std::memory_order_relaxed)) {
+        Dir            entry;
+        int64_t const  first    = done.load(std::memory_order_acquire);
+        Presence const presence = sm.look_up(&key, &entry);
+        // Not to be loaded before what look_up() reads.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        int64_t const last = begun.load(std::memory_order_acquire);
+        if (presence == Presence::UNKNOWN) {
+          continue;
+        }
+        int64_t const offset   = presence == Presence::FOUND ? dir_offset(&entry) : 0;
+        bool          is_right = false;
+        for (int64_t state = first; state <= last && !is_right; ++state) {
+          is_right = offset_in(state) == offset;
+        }
+        if (presence == Presence::FOUND) {
+          ++my_found;
+          my_wrong += !is_right;
+        } else {
+          ++my_absent;
+          my_wrong_absent += !is_right;
+        }
+      }
+      wrong        += my_wrong;
+      found        += my_found;
+      absent       += my_absent;
+      wrong_absent += my_wrong_absent;
+    });
+  }
+
+  Dir        current;
+  int64_t    state = 0;
+  auto const end   = std::chrono::steady_clock::now() + DURATION;
+  while (std::chrono::steady_clock::now() < end) {
+    ++state;
+    {
+      SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+      begun.store(state, std::memory_order_seq_cst);
+      if (int64_t const offset = offset_in(state); offset == 0) {
+        dir.header->phase = !dir.header->phase;
+        set_position(0);
+        // As in agg_wrap(): what was written last time around goes, or it would look valid once the position is past it.
+        dir.remove(&key, &sm, &current);
+        dir.cleanup(&sm);
+        set_position(blocks);
+      } else {
+        Dir const next = stripe.entry(offset);
+        if (state % WRAP == 1) {
+          dir.insert(&key, &sm, &next);
+        } else {
+          dir.overwrite(&key, &sm, &next, &current);
+        }
+        current = next;
+      }
+      done.store(state, std::memory_order_release);
+    }
+    for (int spin = state % 64; spin > 0; --spin) {
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+  }
+  is_done = true;
+  for (auto &t : readers) {
+    t.join();
+  }
+
+  CAPTURE(state, found.load(), absent.load());
+  CHECK(wrong == 0);
+  CHECK(wrong_absent == 0);
+  // It has to work while there are changes, not only be safe.
+  CHECK(found > 0);
 }

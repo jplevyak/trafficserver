@@ -146,7 +146,7 @@ struct Dir {
 
 /** Store a word of a directory entry.
 
-    StripeSM::is_absent() reads the entries of a stripe without its lock, so every store to one must be atomic. The release
+    StripeSM::look_up() reads the entries of a stripe without its lock, so every store to one must be atomic. The release
     pairs with the acquire of dir_load_word(): a reader that sees the new value also sees that the segment is being changed.
  */
 inline void
@@ -249,6 +249,13 @@ struct OpenDirEntry {
   {
     return num_writers > 1;
   }
+};
+
+/// What can be known about an object without the stripe lock.
+enum class Presence {
+  ABSENT,  ///< There is certainly nothing to read.
+  FOUND,   ///< There is an entry that can be used.
+  UNKNOWN, ///< It takes the stripe lock to know.
 };
 
 struct OpenDir {
@@ -410,17 +417,18 @@ public:
   int max_bucket_depth() const;
 
   int probe(const CacheKey *, const StripeSM *, Dir *, const Dir **) const;
-  /** Whether the bucket of @a key can have an entry for it, going by the tags alone.
+  /** Look for the first entry that could be for @a key, without the stripe lock.
 
-      Needs no lock, but the answer only counts if the version of the segment shows that it did not change meanwhile. An
-      entry that is stale or for another key can make this @c true, as can a chain that is too long to follow.
+      @param[out] entry A copy of that, if it is found. It can be stale, or for another key with the same tag.
+      @return This is only true if the version of the segment is even before, and the same after. If it changes meanwhile, then
+      the result can be anything.
    */
-  bool may_contain(const CacheKey *key) const;
-  int  insert(const CacheKey *key, StripeSM *stripe, const Dir *to_part);
-  int  overwrite(const CacheKey *key, StripeSM *stripe, const Dir *to_part, const Dir *overwrite, bool must_overwrite = true);
-  int  remove(const CacheKey *key, StripeSM *stripe, const Dir *del);
-  void free_entry(Dir *e, int s);
-  int  check() const;
+  Presence find_first(const CacheKey *key, Dir *entry) const;
+  int      insert(const CacheKey *key, StripeSM *stripe, const Dir *to_part);
+  int      overwrite(const CacheKey *key, StripeSM *stripe, const Dir *to_part, const Dir *overwrite, bool must_overwrite = true);
+  int      remove(const CacheKey *key, StripeSM *stripe, const Dir *del);
+  void     free_entry(Dir *e, int s);
+  int      check() const;
   /// check() for one segment, so a caller already walking segments need not stream the whole directory a second time.
   int check_segment(int s) const;
   /// Copies all but the segments to the same places in @a buf, which holds @c raw_dir_size bytes.

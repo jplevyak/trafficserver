@@ -742,6 +742,7 @@ StripeSM::dir_init_done(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */
   } else {
     int i = gnstripes++;
     ink_assert(!gstripes[i]);
+    this->publish_position();
     gstripes[i] = this;
     SET_HANDLER(&StripeSM::aggWrite);
     cache->vol_initialized(fd != -1);
@@ -800,6 +801,7 @@ StripeSM::aggWriteDone(int event, Event *e)
     }
     this->_write_buffer.reset_buffer_pos();
   }
+  this->publish_position();
   set_io_not_in_progress();
   // callback ready sync CacheVCs
   CacheVC *c = nullptr;
@@ -888,6 +890,7 @@ Lagain:
     ink_assert(sync.head);
     int l = round_to_approx_size(sizeof(Doc));
     this->_write_buffer.seek(l);
+    this->publish_position();
     Doc *d = reinterpret_cast<Doc *>(this->_write_buffer.get_buffer());
     memset(static_cast<void *>(d), 0, sizeof(Doc));
     d->magic        = DOC_MAGIC;
@@ -940,6 +943,7 @@ StripeSM::aggregate_pending_writes(Queue<CacheVC, Continuation::Link_link> &toca
          this->directory.header->write_pos + this->_write_buffer.get_buffer_pos(), c->first_key.slice32(0));
     [[maybe_unused]] int wrotelen = this->_agg_copy(c);
     ink_assert(writelen == wrotelen);
+    this->publish_position();
     CacheVC *n = static_cast<CacheVC *>(c->link.next);
     this->_write_buffer.get_pending_writers().dequeue();
     if (c->f.sync && c->f.use_first_key) {
@@ -1128,6 +1132,7 @@ StripeSM::agg_wrap()
 
   directory.header->cycle++;
   directory.header->agg_pos = directory.header->write_pos;
+  this->publish_position();
   dir_lookaside_cleanup(this);
   this->directory.cleanup(this);
   {

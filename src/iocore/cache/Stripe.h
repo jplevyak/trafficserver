@@ -33,6 +33,7 @@
 #include "tscore/ink_align.h"
 #include "tscore/ink_memory.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -133,6 +134,65 @@ public:
 
   int get_agg_buf_pos() const;
 
+  /** Where the next document will be written, and in which phase, as one value that can be read without the stripe lock.
+
+      This is what decides which directory entries are valid. It only says where writing was, which can have moved on.
+   */
+  class Position
+  {
+  public:
+    Position(off_t block, bool phase) : _value(static_cast<uint64_t>(block) << 1 | phase) {}
+
+    /** Whether the document of an entry is certainly still there, and not about to be overwritten.
+
+        If not then it may be anyway, as this does not know how much of what is being written is on disk.
+     */
+    bool is_sure_of(Dir const &dir) const;
+
+    /// The number of blocks from the start of the stripe's data.
+    off_t
+    block() const
+    {
+      return _value >> 1;
+    }
+
+    bool
+    phase() const
+    {
+      return _value & 1;
+    }
+
+    bool operator==(Position const &) const = default;
+
+  private:
+    friend class Stripe;
+    explicit Position(uint64_t value) : _value(value) {}
+
+    uint64_t _value;
+  };
+
+  Position
+  published_position() const
+  {
+    return Position{_position.load(std::memory_order_acquire)};
+  }
+
+  /** Make the position known to readers that do not have the stripe lock.
+
+      Call this with the lock after each change to the phase, the write position or the length of what is in the write buffer.
+   */
+  void
+  publish_position()
+  {
+    _position.store(this->_current_position()._value, std::memory_order_release);
+  }
+
+  bool
+  is_position_published() const
+  {
+    return this->published_position() == this->_current_position();
+  }
+
   /**
    * Retrieve a document from the aggregate write buffer.
    *
@@ -157,12 +217,34 @@ protected:
   [[nodiscard]] bool flush_aggregate_write_buffer(int fd);
 
 private:
+  std::atomic<uint64_t> _position{0}; ///< A @c Position.
+
+  Position _current_position() const;
+
   void _init_hash_text(CacheDisk const *disk, off_t blocks, off_t dir_skip);
   void _init_data(off_t store_block_size, int avg_obj_size = -1);
   void _init_data_internal(int avg_obj_size = -1); // Defaults to cache_config_min_average_object_size;
   void _init_directory(std::size_t directory_size, int header_size, int footer_size);
   bool _shm_segment_membership_is_valid(int s, const Dir *seg, int64_t segment_entries, std::vector<bool> &visited) const;
 };
+
+inline bool
+Stripe::Position::is_sure_of(Dir const &dir) const
+{
+  if (dir_is_empty(&dir)) {
+    return false;
+  }
+  off_t const at = dir_offset(&dir) - 1;
+  return this->phase() == static_cast<bool>(dir_phase(&dir)) ? at < this->block() :
+                                                               at >= this->block() + AGG_SIZE / CACHE_BLOCK_SIZE;
+}
+
+inline Stripe::Position
+Stripe::_current_position() const
+{
+  off_t const end = this->directory.header->write_pos + this->_write_buffer.get_buffer_pos();
+  return Position{(end - this->start) / CACHE_BLOCK_SIZE, this->directory.header->phase != 0};
+}
 
 inline uint32_t
 Stripe::round_to_approx_size(uint32_t l) const

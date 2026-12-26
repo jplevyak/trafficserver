@@ -142,6 +142,13 @@ struct CacheVC : public CacheVConnection {
   int  handleReadDone(int event, void *data);
   int  handleRead(int event, Event *e);
   bool load_from_ram_cache();
+  /** Load the first document from the RAM cache without the stripe lock.
+
+      @param[in] found What StripeSM::look_up() found for @c key.
+      @return Whether it was there. If so then this is as it would be after a read, for openReadStartHead. If not then nothing
+      has changed.
+   */
+  bool load_from_ram_cache_unlocked(Dir const &found);
   bool load_from_last_open_read_call();
   bool load_from_aggregation_buffer();
   int  do_read_call(CacheKey *akey);
@@ -326,6 +333,7 @@ struct CacheVC : public CacheVConnection {
       unsigned int hit_evacuate             : 1;
       unsigned int compressed_in_ram        : 1; // compressed state in ram cache
       unsigned int allow_empty_doc          : 1; // used for cache empty http document
+      unsigned int found_unlocked           : 1; // buf and dir are from load_from_ram_cache_unlocked
       unsigned int wrong_head               : 1; // the document in buf is corrupt or for another key, so look for the next
     } f;
   };

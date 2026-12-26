@@ -391,12 +391,17 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
   }
   ink_assert(caches[type] == this);
 
-  StripeSM *stripe = key_to_stripe(key, hostname);
-  if (stripe->is_absent(key)) {
+  StripeSM      *stripe = key_to_stripe(key, hostname);
+  Dir            found;
+  Presence const presence = stripe->look_up(key, &found);
+  if (presence == Presence::ABSENT) {
     return fail_open_read(cont, stripe);
   }
 
   CacheVC *c = new_read_vc(cont, key, type, stripe);
+  if (presence == Presence::FOUND && c->load_from_ram_cache_unlocked(found)) {
+    goto Lcallreturn;
+  }
   {
     STRIPE_TRY_LOCK(lock, stripe, cont->mutex->thread_holding);
     if (!lock.is_locked()) {
@@ -580,8 +585,10 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request,
   }
   ink_assert(caches[type] == this);
 
-  StripeSM *stripe = key_to_stripe(key, hostname, volume_host_rec);
-  if (stripe->is_absent(key)) {
+  StripeSM      *stripe = key_to_stripe(key, hostname, volume_host_rec);
+  Dir            found;
+  Presence const presence = stripe->look_up(key, &found);
+  if (presence == Presence::ABSENT) {
     return fail_open_read(cont, stripe);
   }
 
@@ -589,6 +596,9 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request,
   CacheVC *c          = new_read_vc(cont, key, CACHE_FRAG_TYPE_HTTP, stripe);
   c->request.copy_shallow(request);
   c->params = params;
+  if (presence == Presence::FOUND && c->load_from_ram_cache_unlocked(found)) {
+    goto Lcallreturn;
+  }
   {
     STRIPE_TRY_LOCK(lock, stripe, cont->mutex->thread_holding);
     if (!lock.is_locked()) {

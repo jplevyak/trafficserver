@@ -550,8 +550,8 @@ Lagain:
   return 0;
 }
 
-bool
-Directory::may_contain(const CacheKey *key) const
+Presence
+Directory::find_first(const CacheKey *key, Dir *entry) const
 {
   // Chains are rarely longer than a few entries. One read while it changes can be of any length, or loop.
   constexpr int MAX_STEPS = 64;
@@ -563,18 +563,21 @@ Directory::may_contain(const CacheKey *key) const
 
   for (int i = 0; i < MAX_STEPS; i++) {
     if (DIR_MASK_TAG(dir_load_word(e, 2)) == tag) {
-      return true;
+      for (int word = 0; word < 5; word++) {
+        entry->w[word] = dir_load_word(e, word);
+      }
+      return Presence::FOUND;
     }
     uint16_t const next = dir_load_word(e, 3);
     if (next == 0) {
-      return false;
+      return Presence::ABSENT;
     }
     if (next >= rows) {
-      return true;
+      return Presence::UNKNOWN;
     }
     e = dir_from_offset(next, seg);
   }
-  return true;
+  return Presence::UNKNOWN;
 }
 
 int

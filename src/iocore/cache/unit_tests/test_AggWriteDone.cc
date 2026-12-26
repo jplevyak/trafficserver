@@ -102,6 +102,7 @@ public:
     stripe->aggWrite(EVENT_CALL, nullptr);
     REQUIRE(!stripe->is_io_in_progress());
     REQUIRE(stripe->get_agg_buf_pos() == agg_len);
+    CHECK(stripe->is_position_published());
 
     // A writer inserts its entry as soon as its doc is in the buffer, before the disk write completes.
     for (auto &vc : writers) {
@@ -119,12 +120,17 @@ public:
     stripe->aggWriteDone(AIO_EVENT_DONE, nullptr);
 
     CHECK(stripe->get_agg_buf_pos() == 0);
+    // Writing goes back to where it was, so a reader without the lock must not take what comes next as written.
+    CHECK(stripe->is_position_published());
     CHECK(ts::Metrics::Gauge::load(cache_rsb.direntries_used) == used_before - static_cast<int64_t>(writers.size()));
     CHECK(ts::Metrics::Gauge::load(stripe->cache_vol->vol_rsb.direntries_used) ==
           vol_used_before - static_cast<int64_t>(writers.size()));
     for (auto &vc : writers) {
       CHECK(stripe->directory.remove(registered_key(vc), stripe, &vc.dir) == 0);
     }
+
+    stripe->agg_wrap();
+    CHECK(stripe->is_position_published());
 
     stripe->clear_dir();
 

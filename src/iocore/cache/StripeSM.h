@@ -160,13 +160,14 @@ public:
   int           begin_read(CacheVC *cont) const;
   OpenDirEntry *open_read(const CryptoHash *key) const;
 
-  /** Whether there is certainly nothing to read for @a key: no entry in the directory, and no writer.
+  /** Look for an object without the stripe lock, so that readers do not wait for the stripe.
 
-      Needs no lock, so a miss does not wait for the stripe. If this is @c false then find out with the lock: there may be an
-      object, or the stripe may have been changing.
+      @param[out] entry If the object is found, a copy of the first entry that could be for @a key, which is valid. As with
+      any entry, the document can be for another key.
+      @return This was so at some time during the call. An object with a writer is never @c FOUND or @c ABSENT.
    */
-  bool is_absent(const CacheKey *key) const;
-  int  close_read(CacheVC *cont) const;
+  Presence look_up(const CacheKey *key, Dir *entry) const;
+  int      close_read(CacheVC *cont) const;
 
   int clear_dir_aio();
   int clear_dir();
@@ -219,6 +220,8 @@ public:
    */
   void recompute_hit_evacuate_window();
   int  within_hit_evacuate_window(Dir const *dir) const;
+  /// The same, for a write position that was read earlier.
+  int within_hit_evacuate_window(Dir const *dir, off_t write_pos) const;
 
   /**
    * StripeSM constructor.
@@ -329,19 +332,27 @@ StripeSM::cancel_trigger()
 inline OpenDirEntry *
 StripeSM::open_read(const CryptoHash *key) const
 {
+  ink_assert(this->is_position_published());
   return open_dir.open_read(key);
 }
 
-inline bool
-StripeSM::is_absent(const CacheKey *key) const
+inline Presence
+StripeSM::look_up(const CacheKey *key, Dir *entry) const
 {
   std::atomic<uint32_t> const &version = directory.versions[key->slice32(0) % directory.segments].value;
   uint32_t const               before  = version.load(std::memory_order_acquire);
 
   // A writer adds the entry before it leaves the open directory. So look for the writer between the loads of the version:
   // if it left before that, then either its entry is seen or the version is different.
-  return (before & 1) == 0 && !open_dir.may_be_open(*key) && !directory.may_contain(key) &&
-         version.load(std::memory_order_relaxed) == before;
+  if ((before & 1) != 0 || open_dir.may_be_open(*key)) {
+    return Presence::UNKNOWN;
+  }
+  Presence found = directory.find_first(key, entry);
+  // A stale entry can have a good one after it, so that is not looked into here.
+  if (found == Presence::FOUND && !this->published_position().is_sure_of(*entry)) {
+    found = Presence::UNKNOWN;
+  }
+  return version.load(std::memory_order_relaxed) == before ? found : Presence::UNKNOWN;
 }
 
 inline int
@@ -365,8 +376,14 @@ StripeSM::get_pending_writers()
 inline int
 StripeSM::within_hit_evacuate_window(Dir const *xdir) const
 {
+  return this->within_hit_evacuate_window(xdir, directory.header->write_pos);
+}
+
+inline int
+StripeSM::within_hit_evacuate_window(Dir const *xdir, off_t write_pos) const
+{
   off_t oft          = dir_offset(xdir) - 1;
-  off_t write_off    = (directory.header->write_pos + AGG_SIZE - start) / CACHE_BLOCK_SIZE;
+  off_t write_off    = (write_pos + AGG_SIZE - start) / CACHE_BLOCK_SIZE;
   off_t delta        = oft - write_off;
   off_t data_cblocks = data_blocks * (STORE_BLOCK_SIZE / CACHE_BLOCK_SIZE);
 

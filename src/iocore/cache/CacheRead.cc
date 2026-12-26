@@ -1169,9 +1169,27 @@ Lagain:
   if (_action.cancelled) {
     return free_CacheVC(this);
   }
-  // The first look, for a lookup or after the stripe was busy.
-  if (!buf && stripe->is_absent(&key)) {
-    goto Ldone;
+  if (!buf) {
+    // The first look, for a lookup or after the stripe was busy.
+    Dir            found;
+    Presence const presence = stripe->look_up(&key, &found);
+    if (presence == Presence::ABSENT) {
+      goto Ldone;
+    }
+    if (presence == Presence::FOUND) {
+      load_from_ram_cache_unlocked(found);
+    }
+  }
+  if (f.found_unlocked) {
+    f.found_unlocked               = 0;
+    doc                            = reinterpret_cast<Doc *>(buf->data());
+    Stripe::Position const written = stripe->published_position();
+    in_evac_window                 = stripe->within_hit_evacuate_window(&dir, stripe->start + written.block() * CACHE_BLOCK_SIZE);
+#ifdef DEBUG
+    evac_write_pos = written.block() + 1;
+    evac_phase     = written.phase();
+#endif
+    goto Lunlocked;
   }
   {
     STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);

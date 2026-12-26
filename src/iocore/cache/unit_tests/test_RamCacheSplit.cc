@@ -69,7 +69,7 @@ struct FakePart : public RamCache {
   }
 
   int
-  get(CryptoHash *key, Ptr<IOBufferData> *, uint64_t auxkey) override
+  get(CryptoHash *key, Ptr<IOBufferData> *, uint64_t auxkey, bool) override
   {
     auto const spot = keys.find(key->u64[0]);
     return spot != keys.end() && spot->second == auxkey;
@@ -217,6 +217,24 @@ TEST_CASE("Without init, as for a volume with no RAM cache, nothing is kept", "[
   CHECK(FakePart::made.empty());
 }
 
+TEST_CASE("A miss counts once if the caller looks again", "[cache][ramcache][split]")
+{
+  auto const make = GENERATE(new_RamCacheLRU, new_RamCacheS3FIFO, new_RamCacheCLFUS);
+
+  static TestStripe stripe;
+  RamCache         *cache = keep(new_RamCacheSplit(make));
+  cache->init(MB, &stripe.sm);
+
+  auto              misses = [] { return ts::Metrics::Counter::load(cache_rsb.ram_cache_misses); };
+  auto const        before = misses();
+  CryptoHash        key    = key_for(1);
+  Ptr<IOBufferData> data;
+  CHECK(cache->get(&key, &data, 0, true) == 0);
+  CHECK(misses() == before);
+  CHECK(cache->get(&key, &data, 0) == 0);
+  CHECK(misses() > before);
+}
+
 // The threads share few enough keys, and the cache is small enough, that objects are found, replaced and pushed out all the
 // time. What a thread finds has to be the object it asked for, in full.
 TEST_CASE("Threads can use a RAM cache without the stripe lock", "[cache][ramcache][split]")
@@ -324,4 +342,86 @@ TEST_CASE("Threads can use a RAM cache without the stripe lock", "[cache][ramcac
   CHECK(size_checks > 0);
   CHECK((compressed > 0) == test.is_compressed);
   CHECK(ts::Metrics::Counter::load(cache_rsb.ram_cache_decompress_failures) == failures);
+}
+
+// A hit on a compressed object leaves the decompressed one in the cache. That must not undo a put() that came meanwhile.
+TEST_CASE("A hit does not put back what was replaced while it was decompressed", "[cache][ramcache][split]")
+{
+  constexpr int      READERS  = 3;
+  constexpr uint32_t MAX_LEN  = 64 * 1024;
+  constexpr auto     DURATION = std::chrono::milliseconds(1500);
+
+  static TestStripe stripe;
+  cache_config_ram_cache_compress        = CACHE_COMPRESSION_NONE;
+  cache_config_ram_cache_use_seen_filter = 0;
+  auto *cache                            = static_cast<RamCacheCLFUS *>(keep(new_RamCacheCLFUS()));
+  cache->init(64 * MB, &stripe.sm);
+  cache_config_ram_cache_compress = CACHE_COMPRESSION_FASTLZ;
+
+  CryptoHash        key   = key_for(1);
+  CryptoHash        other = key_for(2);
+  std::atomic<bool> is_done{false};
+  std::atomic<bool> is_paused{true}; ///< While the object is compressed, as each hit would make it the last entry.
+  std::atomic<int>  compressed{0}, begun{0};
+
+  auto put = [&](CryptoHash &k, char version) {
+    uint32_t const    len  = MAX_LEN - version * 256;
+    Ptr<IOBufferData> data = make_ptr(new_IOBufferData(iobuffer_size_to_index(MAX_LEN, MAX_BUFFER_SIZE_INDEX), MEMALIGNED));
+    memset(data->data(), version, len);
+    cache->put(&k, data.get(), len, false, 0);
+  };
+
+  std::vector<std::thread> readers;
+  for (int i = 0; i < READERS; ++i) {
+    readers.emplace_back([&, k = key]() mutable {
+      EThread *self = new EThread();
+      self->set_specific();
+      while (!is_done.load(std::memory_order_relaxed)) {
+        if (is_paused.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+          continue;
+        }
+        Ptr<IOBufferData> data;
+        ++begun;
+        compressed += cache->get(&k, &data, 0) > RAM_HIT_COMPRESS_NONE;
+      }
+      delete self;
+    });
+  }
+
+  int        stale = 0, rounds = 0;
+  auto const end = std::chrono::steady_clock::now() + DURATION;
+  while (std::chrono::steady_clock::now() < end) {
+    char const version = 1 + rounds++ % 100;
+    // Let a reader get some way into the last one, and differently each time.
+    int const before = begun;
+    is_paused        = false;
+    while (begun == before) {
+      std::this_thread::yield();
+    }
+    auto const replace = std::chrono::steady_clock::now() + std::chrono::microseconds(rounds % 40);
+    while (std::chrono::steady_clock::now() < replace) {}
+    put(key, version);
+    // Long enough for the readers that had the last one to be done with it.
+    for (int i = 0; i < 20; ++i) {
+      Ptr<IOBufferData> data;
+      if (cache->get(&key, &data, 0)) {
+        stale += data->data()[0] != version;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(5));
+    }
+    is_paused = true;
+    // A pass stops at the last entry without compressing it.
+    put(other, version);
+    cache->compress_entries(this_ethread());
+  }
+  is_done = true;
+  for (auto &t : readers) {
+    t.join();
+  }
+  cache_config_ram_cache_compress = CACHE_COMPRESSION_NONE;
+
+  CAPTURE(rounds);
+  CHECK(stale == 0);
+  CHECK(compressed > 0);
 }

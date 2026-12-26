@@ -560,6 +560,7 @@ Stripe::flush_aggregate_write_buffer(int fd)
   this->directory.header->write_pos      += this->_write_buffer.get_buffer_pos();
   ink_assert(this->directory.header->write_pos == this->directory.header->agg_pos);
   this->_write_buffer.reset_buffer_pos();
+  this->publish_position();
   this->directory.header->write_serial++;
 
   return true;
