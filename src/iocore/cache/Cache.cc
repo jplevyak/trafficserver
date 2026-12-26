@@ -335,6 +335,25 @@ fail_open_read(Continuation *cont, StripeSM *stripe)
   return ACTION_RESULT_DONE;
 }
 
+/** Make the CacheVC for a read, and count it as active.
+
+    This takes long enough that it is worth doing before taking the stripe lock.
+ */
+static CacheVC *
+new_read_vc(Continuation *cont, const CacheKey *key, CacheFragType type, StripeSM *stripe)
+{
+  CacheVC *c = new_CacheVC(cont);
+  SET_CONTINUATION_HANDLER(c, &CacheVC::openReadStartHead);
+  c->vio.op    = VIO::READ;
+  c->op_type   = static_cast<int>(CacheOpType::Read);
+  c->first_key = c->key = c->earliest_key = *key;
+  c->stripe                               = stripe;
+  c->frag_type                            = type;
+  ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
+  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
+  return c;
+}
+
 Action *
 Cache::lookup(Continuation *cont, const CacheKey *key, CacheFragType type, std::string_view hostname) const
 {
@@ -377,39 +396,20 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
     return fail_open_read(cont, stripe);
   }
 
-  Dir           result;
-  const Dir    *last_collision = nullptr;
-  ProxyMutex   *mutex          = cont->mutex.get();
-  OpenDirEntry *od             = nullptr;
-  CacheVC      *c              = nullptr;
-  // Counted before the try-lock to keep gauge updates out from under the stripe mutex; see the HTTP Cache::open_read.
-  ts::Metrics::Gauge::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].active);
+  CacheVC *c = new_read_vc(cont, key, type, stripe);
   {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked() || (od = stripe->open_read(key)) || stripe->directory.probe(key, stripe, &result, &last_collision)) {
-      c = new_CacheVC(cont);
-      SET_CONTINUATION_HANDLER(c, &CacheVC::openReadStartHead);
-      c->vio.op    = VIO::READ;
-      c->op_type   = static_cast<int>(CacheOpType::Read);
-      c->first_key = c->key = c->earliest_key = *key;
-      c->stripe                               = stripe;
-      c->frag_type                            = type;
-      c->od                                   = od;
-    }
-    if (!c) {
-      goto Lmiss;
-    }
+    STRIPE_TRY_LOCK(lock, stripe, cont->mutex->thread_holding);
     if (!lock.is_locked()) {
       count_stripe_lock_contention(stripe);
       CONT_SCHED_LOCK_RETRY(c);
       return &c->_action;
     }
-    if (c->od) {
+    if ((c->od = stripe->open_read(key))) {
       goto Lwriter;
     }
-    c->dir            = result;
-    c->last_collision = last_collision;
+    if (!stripe->directory.probe(key, stripe, &c->dir, &c->last_collision)) {
+      goto Lmiss;
+    }
     switch (c->do_read_call(&c->key)) {
     case EVENT_DONE:
       return ACTION_RESULT_DONE;
@@ -420,8 +420,7 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
     }
   }
 Lmiss:
-  ts::Metrics::Gauge::decrement(cache_rsb.status[static_cast<int>(CacheOpType::Read)].active);
-  ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].active);
+  free_CacheVC(c);
   return fail_open_read(cont, stripe);
 Lwriter:
   SET_CONTINUATION_HANDLER(c, &CacheVC::openReadFromWriter);
@@ -586,46 +585,25 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request,
     return fail_open_read(cont, stripe);
   }
 
-  Dir           result;
-  const Dir    *last_collision = nullptr;
-  ProxyMutex   *mutex          = cont->mutex.get();
-  OpenDirEntry *od             = nullptr;
-  CacheVC      *c              = nullptr;
-  bool          handed_off     = false;
-
-  // Counted before the try-lock so the gauges are not updated under the stripe mutex. Every path that creates a CacheVC
-  // hands it the count, and free_CacheVC releases it. Lmiss creates none, so it undoes it.
-  ts::Metrics::Gauge::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].active);
+  bool     handed_off = false;
+  CacheVC *c          = new_read_vc(cont, key, CACHE_FRAG_TYPE_HTTP, stripe);
+  c->request.copy_shallow(request);
+  c->params = params;
   {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked() || (od = stripe->open_read(key)) || stripe->directory.probe(key, stripe, &result, &last_collision)) {
-      c            = new_CacheVC(cont);
-      c->first_key = c->key = c->earliest_key = *key;
-      c->stripe                               = stripe;
-      c->vio.op                               = VIO::READ;
-      c->op_type                              = static_cast<int>(CacheOpType::Read);
-      c->request.copy_shallow(request);
-      c->frag_type = CACHE_FRAG_TYPE_HTTP;
-      c->params    = params;
-      c->od        = od;
-    }
+    STRIPE_TRY_LOCK(lock, stripe, cont->mutex->thread_holding);
     if (!lock.is_locked()) {
-      SET_CONTINUATION_HANDLER(c, &CacheVC::openReadStartHead);
       count_stripe_lock_contention(stripe);
       CONT_SCHED_LOCK_RETRY(c);
       return &c->_action;
     }
-    if (!c) {
-      goto Lmiss;
-    }
-    if (c->od) {
+    if ((c->od = stripe->open_read(key))) {
       goto Lwriter;
     }
+    if (!stripe->directory.probe(key, stripe, &c->dir, &c->last_collision)) {
+      goto Lmiss;
+    }
     // hit
-    c->dir = c->first_dir = result;
-    c->last_collision     = last_collision;
-    SET_CONTINUATION_HANDLER(c, &CacheVC::openReadStartHead);
+    c->first_dir = c->dir;
     switch (c->do_read_call(&c->key)) {
     case EVENT_DONE:
       return ACTION_RESULT_DONE;
@@ -639,8 +617,7 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheHTTPHdr *request,
     }
   }
 Lmiss:
-  ts::Metrics::Gauge::decrement(cache_rsb.status[static_cast<int>(CacheOpType::Read)].active);
-  ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].active);
+  free_CacheVC(c);
   return fail_open_read(cont, stripe);
 Lwriter:
   cont->handleEvent(CACHE_EVENT_OPEN_READ_RWW, nullptr);

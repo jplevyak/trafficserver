@@ -1397,6 +1397,126 @@ OpenReadStartHeadTest::add_cases()
     });
   }
 
+  // 13. The first document read for the key is corrupt, or for another key. That is found without the stripe lock, so the
+  // handler takes it again to remove a corrupt entry and to look for the next entry. A test has no hook between the two
+  // holds, so for a busy stripe it starts at the second, with wrong_head set as the first leaves it.
+  enum class Head { CORRUPT, FOREIGN };
+  enum class Next { NONE, IN_RAM }; ///< Whether the key has another entry, whose document is the right one.
+  enum class Stripe { FREE, BUSY, BUSY_ENTRY_REPLACED };
+  constexpr bool IS_LOOKUP = true;
+  constexpr bool IS_READ   = false;
+  struct WrongHeadCase {
+    char const *name;
+    Head        head;
+    Next        next;
+    Stripe      stripe;
+    bool        is_lookup;
+    int         event;
+  };
+  for (WrongHeadCase c : {
+         WrongHeadCase{"13a corrupt, no other entry",            Head::CORRUPT, Next::NONE,   Stripe::FREE,                IS_READ,
+                       CACHE_EVENT_OPEN_READ_FAILED                                                                                                               },
+         WrongHeadCase{"13b corrupt, then a hit",                Head::CORRUPT, Next::IN_RAM, Stripe::FREE,                IS_READ,   CACHE_EVENT_OPEN_READ       },
+         WrongHeadCase{"13c collision, then a hit",              Head::FOREIGN, Next::IN_RAM, Stripe::FREE,                IS_READ,   CACHE_EVENT_OPEN_READ       },
+         WrongHeadCase{"13d corrupt, stripe busy",               Head::CORRUPT, Next::NONE,   Stripe::BUSY,                IS_READ,   CACHE_EVENT_OPEN_READ_FAILED},
+         WrongHeadCase{"13e corrupt, stripe busy, then a hit",   Head::CORRUPT, Next::IN_RAM, Stripe::BUSY,                IS_READ,
+                       CACHE_EVENT_OPEN_READ                                                                                                                      },
+         WrongHeadCase{"13f collision, stripe busy",             Head::FOREIGN, Next::NONE,   Stripe::BUSY,                IS_READ,
+                       CACHE_EVENT_OPEN_READ_FAILED                                                                                                               },
+         WrongHeadCase{"13g collision, stripe busy, then a hit", Head::FOREIGN, Next::IN_RAM, Stripe::BUSY,                IS_READ,
+                       CACHE_EVENT_OPEN_READ                                                                                                                      },
+         WrongHeadCase{"13h corrupt, replaced while busy",       Head::CORRUPT, Next::IN_RAM, Stripe::BUSY_ENTRY_REPLACED, IS_READ,
+                       CACHE_EVENT_OPEN_READ                                                                                                                      },
+         WrongHeadCase{"13i lookup, corrupt",                    Head::CORRUPT, Next::NONE,   Stripe::FREE,                IS_LOOKUP, CACHE_EVENT_LOOKUP_FAILED   },
+         WrongHeadCase{"13j lookup, collision, then a hit",      Head::FOREIGN, Next::IN_RAM, Stripe::FREE,                IS_LOOKUP,
+                       CACHE_EVENT_LOOKUP                                                                                                                         },
+  }) {
+    auto key    = std::make_shared<CacheKey>();
+    auto reader = std::make_shared<Reader *>();
+    auto first  = std::make_shared<Entry>();
+    auto next   = std::make_shared<int64_t>(0);
+    auto gauges = std::make_shared<Gauges>();
+    begin(c.name);
+    then([=, this] {
+      rand_CacheKey(key.get());
+      CacheKey foreign;
+      rand_CacheKey(&foreign);
+
+      // Another entry for the key, with its document in the RAM cache so that no read of the disk is needed.
+      auto add_next = [&] {
+        off_t const block = next_block();
+        SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
+        Dir dir = first->dir;
+        dir_set_offset(&dir, block + 1);
+        Ptr<IOBufferData> data = make_http_doc(*key);
+        // The second put is for a RAM cache that only admits what it has seen before.
+        for (int i = 0; i < 2; ++i) {
+          _stripe->ram_cache->put(key.get(), data.get(), reinterpret_cast<Doc *>(data->data())->len, false, block + 1);
+        }
+        REQUIRE(_stripe->directory.insert(key.get(), _stripe, &dir));
+        *next = block + 1;
+      };
+
+      *first = insert_entry(_stripe, *key, next_block());
+      if (c.next == Next::IN_RAM && c.stripe != Stripe::BUSY_ENTRY_REPLACED) {
+        add_next();
+      }
+      *reader                = new_reader(_stripe);
+      *gauges                = read_gauges(_stripe);
+      Ptr<IOBufferData> data = make_http_doc(c.head == Head::FOREIGN ? foreign : *key);
+      if (c.head == Head::CORRUPT) {
+        reinterpret_cast<Doc *>(data->data())->magic = DOC_CORRUPT;
+      }
+      CacheVC *vc  = new_read_vc(*reader, *key, *first, data);
+      vc->f.lookup = c.is_lookup;
+      SET_CONTINUATION_HANDLER(vc, &CacheVC::openReadStartHead);
+      if (c.stripe == Stripe::FREE) {
+        vc->handleEvent(AIO_EVENT_DONE, nullptr);
+        return;
+      }
+
+      vc->f.wrong_head = 1;
+      StripeLockHolder holder(_stripe->mutex.get());
+      REQUIRE(holder.held());
+      int const ret = vc->handleEvent(AIO_EVENT_DONE, nullptr);
+      EXPECT(ret == EVENT_CONT);
+      EXPECT((*reader)->calls == 0);
+      EXPECT(vc->trigger != nullptr);
+      holder.release();
+      if (c.stripe == Stripe::BUSY_ENTRY_REPLACED) {
+        SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
+        bool const is_removed = _stripe->directory.remove(key.get(), _stripe, &first->dir);
+        EXPECT(is_removed);
+        add_next();
+      }
+    });
+    wait_for([=] { return (*reader)->calls > 0; }, "the read to end");
+    then([=, this] {
+      EXPECT((*reader)->calls == 1);
+      EXPECT((*reader)->event == c.event);
+      EXPECT(!(*reader)->held_here);
+      EXPECT(read_gauges(_stripe) == *gauges);
+
+      // A corrupt entry goes. One for another object stays, as does the good one.
+      SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
+      std::set<int64_t> expected;
+      if (c.head == Head::FOREIGN) {
+        expected.insert(dir_offset(&first->dir));
+      }
+      if (*next != 0) {
+        expected.insert(*next);
+      }
+      std::set<int64_t> found;
+      Dir               dir;
+      Dir const        *last_collision = nullptr;
+      dir_clear(&dir);
+      for (int i = 0; i < 3 && _stripe->directory.probe(key.get(), _stripe, &dir, &last_collision); ++i) {
+        found.insert(dir_offset(&dir));
+      }
+      EXPECT(found == expected);
+    });
+  }
+
   // 20. Both alternates have lost their bodies. The read rewrites the header block without the one it chose, starts over,
   // chooses the other, and with none left removes the entry. A plugin's selection hook sees each choice, never with the
   // stripe lock held. This case is last, as the hook stays installed.

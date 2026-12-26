@@ -1157,11 +1157,13 @@ CacheVC::openReadStartHead(int event, Event *e)
   intptr_t err            = ECACHE_NO_DOC;
   Doc     *doc            = nullptr;
   bool     in_evac_window = false;
+  bool     is_wrong_head  = false;
 #ifdef DEBUG
   // For the cache_hit_evac debug line, which is logged after the lock is released.
   off_t evac_write_pos = 0;
   int   evac_phase     = 0;
 #endif
+Lagain:
   cancel_trigger();
   set_io_not_in_progress();
   if (_action.cancelled) {
@@ -1182,6 +1184,8 @@ CacheVC::openReadStartHead(int event, Event *e)
     if (!io.ok()) {
       goto Ldone;
     }
+    is_wrong_head = f.wrong_head;
+    f.wrong_head  = 0;
     // an object needs to be outside the aggregation window in order to be
     // be evacuated as it is read
     if (!stripe->dir_agg_valid(&dir)) {
@@ -1192,33 +1196,19 @@ CacheVC::openReadStartHead(int event, Event *e)
       goto Lread;
     }
     doc = reinterpret_cast<Doc *>(buf->data());
-    if (doc->magic != DOC_MAGIC) {
-      char tmpstring[CRYPTO_HEX_SIZE];
-      if (is_action_tag_set("cache")) {
-        ink_release_assert(false);
+    if (is_wrong_head) {
+      if (doc->magic != DOC_MAGIC) {
+        // remove the dir entry
+        stripe->directory.remove(&key, stripe, &dir);
+        // try going through the directory entries again
+        // in case the dir entry we deleted doesnt correspond
+        // to the key we are looking for. This is possible
+        // because of directory collisions
+        last_collision = nullptr;
       }
-      if (doc->magic == DOC_CORRUPT) {
-        Warning("Head: Doc checksum does not match for %s", key.toHexStr(tmpstring));
-      } else {
-        Warning("Head: Doc magic does not match for %s", key.toHexStr(tmpstring));
-      }
-      // remove the dir entry
-      stripe->directory.remove(&key, stripe, &dir);
-      // try going through the directory entries again
-      // in case the dir entry we deleted doesnt correspond
-      // to the key we are looking for. This is possible
-      // because of directory collisions
-      last_collision = nullptr;
       goto Lread;
     }
-    if (!(doc->first_key == key)) {
-      goto Lread;
-    }
-    if (f.lookup) {
-      goto Lookup;
-    }
-    earliest_dir = dir;
-    // The first fragment is found. Leaving this block releases the stripe lock. The document buffer may be shared
+    // The first fragment has been read. Leaving this block releases the stripe lock. The document buffer may be shared
     // with the RAM cache and other readers, but its header was unmarshalled under the stripe lock before the buffer
     // was published, and nothing below writes it. The evacuation window reads the directory header, so read it now,
     // along with the header fields the cache_hit_evac debug line logs in a debug build.
@@ -1260,6 +1250,28 @@ CacheVC::openReadStartHead(int event, Event *e)
   // A probe that ran out of collisions falls out of the locked block as a miss.
   goto Ldone;
 Lunlocked: {
+  // The document is often not in the CPU cache, so do not make others wait for the lock while it is read.
+  if (doc->magic != DOC_MAGIC) {
+    char tmpstring[CRYPTO_HEX_SIZE];
+    if (is_action_tag_set("cache")) {
+      ink_release_assert(false);
+    }
+    if (doc->magic == DOC_CORRUPT) {
+      Warning("Head: Doc checksum does not match for %s", key.toHexStr(tmpstring));
+    } else {
+      Warning("Head: Doc magic does not match for %s", key.toHexStr(tmpstring));
+    }
+    f.wrong_head = 1;
+    goto Lagain;
+  }
+  if (!(doc->first_key == key)) {
+    f.wrong_head = 1;
+    goto Lagain;
+  }
+  if (f.lookup) {
+    goto Lookup;
+  }
+  earliest_dir = dir;
   // Alternate selection reads the cached request and response headers in place. Those headers may be shared with
   // other readers, so it must not write them, including through lazy caches such as HTTPHdr::url_get().
   CacheHTTPInfo *alternate_tmp;
