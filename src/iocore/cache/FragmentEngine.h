@@ -35,7 +35,7 @@ struct Doc;
 
 /** Names one stored version of a fragment. Only the engine that made it knows what is in it.
 
-    If the engine moves the fragment then this no longer names it.
+    If the engine moves the fragment then this no longer names it, which a FragmentMoveListener is told.
  */
 struct FragmentRef {
   uint64_t words[2] = {0, 0};
@@ -143,6 +143,20 @@ struct FragmentWrite {
 
 constexpr int FRAGMENT_EVENT_READ   = AIO_EVENT_DONE;
 constexpr int FRAGMENT_EVENT_STORED = AIO_EVENT_DONE;
+
+/** Is told when an engine moves the head of an object to keep it from being lost.
+
+    A writer replaces the head that it read, so it has to know what that has become. Heads are all that is told, because nothing
+    else is replaced.
+ */
+class FragmentMoveListener
+{
+public:
+  virtual ~FragmentMoveListener() = default;
+
+  /// What was @a from is now @a to, and is found there by @a key. The caller has the lock of the open directory.
+  virtual void head_moved(CacheKey const &key, FragmentRef from, FragmentRef to) = 0;
+};
 
 /** Stores fragments, each by a key.
 

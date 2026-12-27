@@ -158,9 +158,19 @@ FragmentRef
 StripeEngine::ref_to(Dir const &dir)
 {
   FragmentRef ref;
-  static_assert(sizeof(dir.w) <= sizeof(ref.words));
-  std::memcpy(ref.words, dir.w, sizeof(dir.w));
+  Dir         entry = dir;
+  dir_set_next(&entry, 0); // Is about the place of the entry in the directory.
+  static_assert(sizeof(entry.w) <= sizeof(ref.words));
+  std::memcpy(ref.words, entry.w, sizeof(entry.w));
   return ref;
+}
+
+void
+StripeEngine::tell_moved(CacheKey const &key, Dir const &from, Dir const &to)
+{
+  if (_listener) {
+    _listener->head_moved(key, ref_to(from), ref_to(to));
+  }
 }
 
 Dir

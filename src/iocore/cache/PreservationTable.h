@@ -45,7 +45,7 @@
 #define offset_evac_bucket(_d, _o) \
   dir_offset_evac_bucket((_d->offset_to_vol_offset(_o)
 
-class CacheEvacuateDocVC;
+class StripeEvacuator;
 
 // Key and Earliest key for each fragment that needs to be evacuated
 struct EvacuationKey {
@@ -69,8 +69,8 @@ struct EvacuationBlock {
   Dir dir;
   Dir new_dir;
   // we need to have a list of evacuationkeys because of collision.
-  EvacuationKey       evac_frags;
-  CacheEvacuateDocVC *earliest_evacuator;
+  EvacuationKey    evac_frags;
+  StripeEvacuator *earliest_evacuator;
   LINK(EvacuationBlock, link);
 };
 

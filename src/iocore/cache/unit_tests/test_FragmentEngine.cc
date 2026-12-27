@@ -22,13 +22,13 @@
  */
 
 #include "main.h"
+#include "test_objects.h"
 #include "../FragmentEngine.h"
 #include "../P_CacheDoc.h"
 #include "../StripeSM.h"
 
 #include <algorithm>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -42,11 +42,6 @@ namespace
 {
 constexpr int64_t SMALL = 2 * 1024;        ///< Is stored in the head.
 constexpr int64_t LARGE = 3 * 1024 * 1024; ///< Has several fragments after the head.
-
-constexpr int64_t WRITE_SIZE = 32 * 1024; ///< Is less than a fragment, so that a large object gets several.
-
-constexpr ink_hrtime POLL_INTERVAL = HRTIME_MSECONDS(5);
-constexpr int        MAX_POLLS     = 2000;
 
 /// Keeps fragments in a map, and counts what it is asked to do with them.
 class MemoryEngine : public FragmentEngine
@@ -317,233 +312,6 @@ private:
   std::map<Id, FragmentRef>             _published;
 };
 
-/// One alternate of an object, and what writes it.
-class Object : public Continuation
-{
-public:
-  Object(char const *url, int64_t size, char const *content_type = "text/html;charset=utf-8")
-    : Continuation(new_ProxyMutex()), size(size), limit(size)
-  {
-    info.create();
-    build_hdrs(info, url, content_type);
-    key = generate_key(info);
-    SET_HANDLER(&Object::write_next);
-  }
-  ~Object() override
-  {
-    info.destroy();
-    free_MIOBuffer(_data);
-  }
-
-  /// Write the object. All the data of a small one is there from the start, so that it is stored in the head.
-  void
-  write(CacheAlternateWrite const &how = CacheAlternateWrite::add())
-  {
-    SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
-    free_MIOBuffer(_data);
-    _data        = new_MIOBuffer(BUFFER_SIZE_INDEX_32K);
-    _data_reader = _data->alloc_reader();
-    _n_filled    = 0;
-    _vio         = nullptr;
-    last_event   = 0;
-    _fill();
-    cacheProcessor.open_write(this, &key, how);
-  }
-
-  /// Change only the headers of an alternate, or remove it.
-  void
-  update(CacheAlternate const &alternate, bool is_removed)
-  {
-    _is_update  = true;
-    _is_removed = is_removed;
-    write(CacheAlternateWrite::update(alternate));
-  }
-
-  /// Let the writer have the rest of the data.
-  void
-  resume()
-  {
-    SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
-    limit = size;
-    _fill();
-    _vio->reenable();
-  }
-
-  int
-  write_next(int event, void *data)
-  {
-    switch (event) {
-    case CACHE_EVENT_OPEN_WRITE:
-      _vc = static_cast<CacheVConnection *>(data);
-      if (!_is_removed) {
-        HTTPInfo stored; // The cache takes this over.
-        stored.copy(&info);
-        cache_set_http_info(_vc, &stored);
-      }
-      if (!_is_update) {
-        _vio = _vc->do_io_write(this, size, _data_reader);
-        return EVENT_CONT;
-      }
-      _is_update = _is_removed = false;
-      break;
-    case VC_EVENT_WRITE_READY:
-      if (_fill()) {
-        _vio->reenable();
-      }
-      return EVENT_CONT;
-    default:
-      break;
-    }
-    last_event = event;
-    if (_vc) {
-      std::exchange(_vc, nullptr)->do_io_close(event == VC_EVENT_ERROR ? EINVAL : -1);
-    }
-    return EVENT_DONE;
-  }
-
-  /// Whether what was started is done, and the cache too.
-  bool
-  is_done() const
-  {
-    return last_event != 0 && !stripe()->open_dir.may_be_open(key.hash);
-  }
-
-  StripeSM *
-  stripe() const
-  {
-    return caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key.hash, key.hostname);
-  }
-
-  int64_t               size;
-  int64_t               limit; ///< How much of the data the writer gets for now.
-  HTTPInfo              info;
-  HttpCacheKey          key;
-  std::vector<CacheKey> fragments;      ///< The keys, in order.
-  int                   last_event = 0; ///< What ended the write.
-
-private:
-  bool
-  _fill()
-  {
-    int64_t const n  = _data->write(GLOBAL_DATA + _n_filled, std::min(limit - _n_filled, WRITE_SIZE));
-    _n_filled       += n;
-    return n > 0;
-  }
-
-  int64_t           _n_filled    = 0;
-  MIOBuffer        *_data        = new_MIOBuffer(BUFFER_SIZE_INDEX_32K);
-  IOBufferReader   *_data_reader = nullptr;
-  CacheVConnection *_vc          = nullptr;
-  VIO              *_vio         = nullptr;
-  bool              _is_update   = false;
-  bool              _is_removed  = false;
-};
-
-/// Removes an object.
-class Remover : public Continuation
-{
-public:
-  explicit Remover(ProxyMutex *mutex) : Continuation(mutex) { SET_HANDLER(&Remover::handle); }
-
-  int
-  handle(int event, void * /* data ATS_UNUSED */)
-  {
-    last_event = event;
-    return EVENT_DONE;
-  }
-
-  int last_event = 0;
-};
-
-/// Reads an object and compares it to what was written.
-class Reader : public Continuation
-{
-public:
-  Reader(ProxyMutex *mutex, Object &object) : Continuation(mutex), _object(object), _buffer(new_MIOBuffer(BUFFER_SIZE_INDEX_32K))
-  {
-    _reader = _buffer->alloc_reader();
-    _policy.reset(object.info.request_get(), &_params);
-    SET_HANDLER(&Reader::handle);
-  }
-  ~Reader() override { free_MIOBuffer(_buffer); }
-
-  void
-  start()
-  {
-    action = cacheProcessor.open_read(this, &_object.key, &_policy);
-  }
-
-  int
-  handle(int event, void *data)
-  {
-    REQUIRE(last_event == 0);
-    switch (event) {
-    case CACHE_EVENT_OPEN_READ_RWW:
-      found_writer = true;
-      return EVENT_CONT;
-    case CACHE_EVENT_OPEN_READ:
-      vc   = static_cast<CacheVConnection *>(data);
-      _vio = vc->do_io_read(this, _object.size, _buffer);
-      return EVENT_CONT;
-    case VC_EVENT_READ_READY:
-      _check();
-      _vio->reenable();
-      return EVENT_CONT;
-    case VC_EVENT_READ_COMPLETE:
-      _check();
-      [[fallthrough]];
-    default:
-      last_event = event;
-      if (vc) {
-        std::exchange(vc, nullptr)->do_io_close();
-      }
-      return EVENT_DONE;
-    }
-  }
-
-  Action           *action       = nullptr;
-  CacheVConnection *vc           = nullptr;
-  int64_t           n_read       = 0;
-  int               last_event   = 0;
-  bool              found_writer = false;
-
-private:
-  void
-  _check()
-  {
-    while (_reader->block_read_avail() > 0) {
-      auto const view = _reader->block_read_view();
-      REQUIRE(std::memcmp(view.data(), GLOBAL_DATA + n_read, view.size()) == 0);
-      n_read += view.size();
-      _reader->consume(view.size());
-    }
-  }
-
-  Object                &_object;
-  MIOBuffer             *_buffer;
-  IOBufferReader        *_reader;
-  VIO                   *_vio = nullptr;
-  MockHttpConfigAccessor _params;
-  MockReadPolicy         _policy;
-};
-
-/// Opens an object for writing and then gives up on it.
-class Writer : public Continuation
-{
-public:
-  explicit Writer(ProxyMutex *mutex) : Continuation(mutex) { SET_HANDLER(&Writer::handle); }
-
-  int
-  handle(int event, void *data)
-  {
-    REQUIRE(event == CACHE_EVENT_OPEN_WRITE);
-    vc = static_cast<CacheVConnection *>(data);
-    return EVENT_DONE;
-  }
-
-  CacheVConnection *vc = nullptr;
-};
-
 constexpr int  NONE         = -1; ///< No fragment is missing.
 constexpr int  HEAD         = 0;
 constexpr int  EARLIEST     = 1;
@@ -579,8 +347,7 @@ constexpr Case CASES[] = {
   {"no later fragment, later", LARGE, Answers::LATER,   LATER_ONE, NOT_EXPIRING, VC_EVENT_ERROR,               0, 1},
 };
 
-/// Runs steps in order. Each is repeated until it returns @c true.
-class Script : public CacheInit
+class Script : public ScriptBase
 {
 public:
   int
@@ -630,39 +397,17 @@ public:
       return true;
     });
 
-    SET_HANDLER(&Script::run);
-    this_ethread()->schedule_imm(this);
-    return 0;
-  }
-
-  int
-  run(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
-  {
-    if (_steps.empty()) {
+    _then([] {
       for (int i = 0; i < gnstripes; ++i) {
         gstripes[i]->fragments = &gstripes[i]->stripe_engine;
       }
-      TEST_DONE();
-      delete this;
-      return EVENT_DONE;
-    }
-    if (_steps.front()()) {
-      _steps.pop_front();
-      _polls = 0;
-    } else {
-      REQUIRE(++_polls < MAX_POLLS);
-    }
-    this_ethread()->schedule_in(this, _polls ? POLL_INTERVAL : 0);
-    return EVENT_CONT;
+      return true;
+    });
+    this->_run();
+    return 0;
   }
 
 private:
-  void
-  _then(std::function<bool()> step)
-  {
-    _steps.push_back(std::move(step));
-  }
-
   /// Write an object, which succeeds.
   void
   _write(Object &object)
@@ -975,20 +720,18 @@ private:
     });
   }
 
-  MemoryEngine                      _engine;
-  Object                            _small{"http://engine.example.com/small", SMALL};
-  Object                            _large{"http://engine.example.com/large", LARGE};
-  Object                            _html{"http://engine.example.com/two", SMALL};
-  Object                            _image{"http://engine.example.com/two", LARGE, "image/jpeg"};
-  FragmentRef                       _html_ref; ///< The head when only @c _html was written.
-  CacheKey                          _image_key;
-  size_t                            _n_published = 0;
-  std::unique_ptr<Reader>           _reader;
-  std::unique_ptr<Remover>          _remover;
-  std::unique_ptr<Writer>           _writer;
-  std::deque<std::function<bool()>> _steps;
-  int                               _polls  = 0;
-  int64_t                           _active = 0; ///< How many reads there were.
+  MemoryEngine             _engine;
+  Object                   _small{"http://engine.example.com/small", SMALL};
+  Object                   _large{"http://engine.example.com/large", LARGE};
+  Object                   _html{"http://engine.example.com/two", SMALL};
+  Object                   _image{"http://engine.example.com/two", LARGE, "image/jpeg"};
+  FragmentRef              _html_ref; ///< The head when only @c _html was written.
+  CacheKey                 _image_key;
+  size_t                   _n_published = 0;
+  std::unique_ptr<Reader>  _reader;
+  std::unique_ptr<Remover> _remover;
+  std::unique_ptr<Writer>  _writer;
+  int64_t                  _active = 0; ///< How many reads there were.
 };
 } // namespace
 

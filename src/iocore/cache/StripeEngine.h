@@ -28,12 +28,11 @@
 
 #include "iocore/eventsystem/Continuation.h"
 
-struct CacheVC;
 class StripeSM;
 
 /** A fragment on its way to the write buffer of a stripe.
 
-    It is either a new one or a copy of one that would be overwritten. That is written by its evacuator, which owns this. The
+    It is either a new one or one that is moved so that it is not overwritten. That has an evacuator, which owns this. The
     stripe lock protects it while it is queued.
  */
 class StripeWrite final : public Continuation
@@ -52,12 +51,13 @@ public:
   /// Give the answer to the writer.
   void answer();
 
-  FragmentWrite *write     = nullptr;
-  CacheVC       *evacuator = nullptr; ///< Its @c buf has the fragment, if there is no @c write.
-  uint32_t       size      = 0;       ///< Rounded, as it takes up in the stripe.
-  uint32_t       serial    = 0;       ///< The write of the stripe that it is part of.
-  Dir            dir;                 ///< Where it was put.
-  bool           is_copied = false;   ///< To the write buffer.
+  FragmentWrite    *write     = nullptr;
+  Continuation     *evacuator = nullptr; ///< Is told when this is copied, if there is no @c write.
+  Ptr<IOBufferData> copy;                ///< The fragment, if there is no @c write.
+  uint32_t          size   = 0;          ///< Rounded, as it takes up in the stripe.
+  uint32_t          serial = 0;          ///< The write of the stripe that it is part of.
+  Dir               dir;                 ///< Where it was put. Until then, for one that is moved, where it was.
+  bool              is_copied = false;   ///< To the write buffer.
 
 private:
   int _retry(int event, void *data);
@@ -92,7 +92,8 @@ public:
     Search() { dir_clear(&dir); }
   };
 
-  explicit StripeEngine(StripeSM *stripe) : _stripe(stripe) {}
+  /// @a listener can be @c nullptr.
+  StripeEngine(StripeSM *stripe, FragmentMoveListener *listener) : _stripe(stripe), _listener(listener) {}
 
   bool try_read(FragmentRead &read) override;
   bool read(FragmentRead &read) override;
@@ -108,6 +109,10 @@ public:
   /// Continue a search from any point, otherwise as read().
   bool resume(FragmentRead &read, Search &&search);
 
+  /// The head for @a key has been moved, and its entry changed.
+  void tell_moved(CacheKey const &key, Dir const &from, Dir const &to);
+
+  /// Refs to the same fragment are equal, wherever in the directory @a dir is from.
   static FragmentRef ref_to(Dir const &dir);
   static Dir         entry_of(FragmentRef ref);
 
@@ -122,7 +127,8 @@ private:
 
   template <typename F> void _with_lock(F f);
 
-  StripeSM *_stripe;
+  StripeSM             *_stripe;
+  FragmentMoveListener *_listener;
 };
 
 /** Decode the alternates of a document from a compressed RAM cache, which has them as they are on disk.

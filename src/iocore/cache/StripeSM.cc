@@ -28,7 +28,7 @@
 #include "StripeSM.h"
 #include "P_CacheDir.h"
 
-#include "CacheEvacuateDocVC.h"
+#include "StripeEvacuator.h"
 #include "PreservationTable.h"
 #include "Stripe.h"
 #include "CacheShm.h"
@@ -633,21 +633,6 @@ StripeSM::handle_recover_write_dir(int /* event ATS_UNUSED */, void * /* data AT
   return dir_init_done(EVENT_IMMEDIATE, nullptr);
 }
 
-CacheEvacuateDocVC *
-new_DocEvacuator(int nbytes, StripeSM *stripe)
-{
-  CacheEvacuateDocVC *c = new_CacheEvacuateDocVC(stripe);
-  c->op_type            = static_cast<int>(CacheOpType::Evacuate);
-  ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
-  c->buf                    = new_IOBufferData(iobuffer_size_to_index(nbytes, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
-  c->stripe                 = stripe;
-  c->stripe_write.evacuator = c;
-  c->earliest_key.clear();
-  SET_CONTINUATION_HANDLER(c, &CacheEvacuateDocVC::evacuateDocDone);
-  return c;
-}
-
 int
 StripeSM::handle_header_read(int event, void *data)
 {
@@ -913,8 +898,7 @@ StripeSM::aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &
       break;
     }
     DDbg(dbg_ctl_agg_read, "copying: %d, %" PRIu64 ", key: %d", this->_write_buffer.get_buffer_pos(),
-         this->directory.header->write_pos + this->_write_buffer.get_buffer_pos(),
-         (c->write ? c->write->object_key : c->evacuator->first_key).slice32(0));
+         this->directory.header->write_pos + this->_write_buffer.get_buffer_pos(), c->write ? c->write->object_key.slice32(0) : 0);
     [[maybe_unused]] int wrotelen = this->_agg_copy(c);
     ink_assert(writelen == wrotelen);
     this->publish_position();
@@ -949,9 +933,8 @@ StripeSM::_agg_copy(StripeWrite *write)
 int
 StripeSM::_copy_evacuator_to_aggregation(StripeWrite *write)
 {
-  CacheVC *vc          = write->evacuator;
-  Doc     *doc         = reinterpret_cast<Doc *>(vc->buf->data());
-  int      approx_size = this->round_to_approx_size(doc->len);
+  Doc *doc         = reinterpret_cast<Doc *>(write->copy->data());
+  int  approx_size = this->round_to_approx_size(doc->len);
 
   ts::Metrics::Counter::increment(cache_rsb.gc_frags_evacuated);
   ts::Metrics::Counter::increment(this->cache_vol->vol_rsb.gc_frags_evacuated);
@@ -962,9 +945,8 @@ StripeSM::_copy_evacuator_to_aggregation(StripeWrite *write)
   off_t doc_offset{this->directory.header->write_pos + this->_write_buffer.get_buffer_pos()};
   this->_write_buffer.add(doc, approx_size);
 
-  vc->dir = vc->overwrite_dir;
-  dir_set_offset(&vc->dir, this->offset_to_vol_offset(doc_offset));
-  dir_set_phase(&vc->dir, this->directory.header->phase);
+  dir_set_offset(&write->dir, this->offset_to_vol_offset(doc_offset));
+  dir_set_phase(&write->dir, this->directory.header->phase);
   return approx_size;
 }
 
@@ -979,6 +961,8 @@ StripeSM::_copy_writer_to_aggregation(StripeWrite *stripe_write)
   ink_assert(!has_alternates(write.type) || write.header_size || write.data_size);
   ink_assert(this->round_to_approx_size(write.doc_size()) == stripe_write->size);
 
+  CacheKey const &entry_key = write.kind == FragmentKind::HEAD ? write.object_key : write.key;
+  dir_set_tag(&stripe_write->dir, DIR_MASK_TAG(entry_key.slice32(2)));
   dir_set_approx_size(&stripe_write->dir, stripe_write->size);
   dir_set_offset(&stripe_write->dir, this->offset_to_vol_offset(doc_offset));
   ink_assert(this->vol_offset(&stripe_write->dir) < (this->skip + this->len));
@@ -1051,10 +1035,9 @@ StripeSM::evac_range(off_t low, off_t high, int evac_phase)
       if (static_cast<off_t>(io.aiocb.aio_offset + io.aiocb.aio_nbytes) > static_cast<off_t>(skip + len)) {
         io.aiocb.aio_nbytes = skip + len - io.aiocb.aio_offset;
       }
-      doc_evacuator                = new_DocEvacuator(io.aiocb.aio_nbytes, this);
-      doc_evacuator->overwrite_dir = first->dir;
+      doc_evacuator = new StripeEvacuator(this, first->dir, io.aiocb.aio_nbytes);
 
-      io.aiocb.aio_buf = doc_evacuator->buf->data();
+      io.aiocb.aio_buf = doc_evacuator->write.copy->data();
       io.action        = this;
       io.thread        = AIO_CALLBACK_THREAD_ANY;
       DDbg(dbg_ctl_cache_evac, "evac_range evacuating %X %" PRId64, dir_tag(&first->dir), dir_offset(&first->dir));
@@ -1076,24 +1059,22 @@ StripeSM::evacuateDocReadDone(int event, Event *e)
   ink_assert(is_io_in_progress());
   set_io_not_in_progress();
   ink_assert(mutex->thread_holding == this_ethread());
-  Doc             *doc = reinterpret_cast<Doc *>(doc_evacuator->buf->data());
+  Doc             *doc = reinterpret_cast<Doc *>(doc_evacuator->write.copy->data());
   CacheKey         next_key;
   EvacuationBlock *b      = nullptr;
-  auto             bucket = dir_evac_bucket(&doc_evacuator->overwrite_dir);
+  auto             bucket = dir_evac_bucket(&doc_evacuator->from);
   if (doc->magic != DOC_MAGIC) {
-    Dbg(dbg_ctl_cache_evac, "DOC magic: %X %" PRId64, dir_tag(&doc_evacuator->overwrite_dir),
-        dir_offset(&doc_evacuator->overwrite_dir));
+    Dbg(dbg_ctl_cache_evac, "DOC magic: %X %" PRId64, dir_tag(&doc_evacuator->from), dir_offset(&doc_evacuator->from));
     ink_assert(doc->magic == DOC_MAGIC);
     goto Ldone;
   }
-  DDbg(dbg_ctl_cache_evac, "evacuateDocReadDone %X offset %" PRId64, doc->key.slice32(0),
-       dir_offset(&doc_evacuator->overwrite_dir));
+  DDbg(dbg_ctl_cache_evac, "evacuateDocReadDone %X offset %" PRId64, doc->key.slice32(0), dir_offset(&doc_evacuator->from));
 
   if (evac_bucket_valid(bucket)) {
     b = this->_preserved_dirs.evacuate[bucket].head;
   }
   while (b) {
-    if (dir_offset(&b->dir) == dir_offset(&doc_evacuator->overwrite_dir)) {
+    if (dir_offset(&b->dir) == dir_offset(&doc_evacuator->from)) {
       break;
     }
     b = b->link.next;
@@ -1101,6 +1082,9 @@ StripeSM::evacuateDocReadDone(int event, Event *e)
   if (!b) {
     goto Ldone;
   }
+  // Not always the block that the read was started for. That goes when its last reader does, and if the fragment is to be kept
+  // after that it gets another. This moves it for that one too.
+  b->f.done = 1;
   // coverity[Y2K38_SAFETY:FALSE]
   if ((b->f.pinned && !b->readers) && doc->pinned < static_cast<uint32_t>(ink_get_hrtime() / HRTIME_SECOND)) {
     goto Ldone;
@@ -1111,23 +1095,20 @@ StripeSM::evacuateDocReadDone(int event, Event *e)
     // if its a head (vector), evacuation is real simple...we just
     // need to write this vector down and overwrite the directory entry.
     if (dir_compare_tag(&b->dir, &doc->first_key)) {
-      doc_evacuator->key = doc->first_key;
-      b->evac_frags.key  = doc->first_key;
-      DDbg(dbg_ctl_cache_evac, "evacuating vector %X offset %" PRId64, doc->first_key.slice32(0),
-           dir_offset(&doc_evacuator->overwrite_dir));
+      b->evac_frags.key = doc->first_key;
+      DDbg(dbg_ctl_cache_evac, "evacuating vector %X offset %" PRId64, doc->first_key.slice32(0), dir_offset(&doc_evacuator->from));
       b->f.unused = 57;
     } else {
       // if its an earliest fragment (alternate) evacuation, things get
       // a little tricky. We have to propagate the earliest key to the next
       // fragments for this alternate. The last fragment to be evacuated
       // fixes up the lookaside buffer.
-      doc_evacuator->key          = doc->key;
       doc_evacuator->earliest_key = doc->key;
       b->evac_frags.key           = doc->key;
       b->evac_frags.earliest_key  = doc->key;
       b->earliest_evacuator       = doc_evacuator;
       DDbg(dbg_ctl_cache_evac, "evacuating earliest %X %X evac: %p offset: %" PRId64, b->evac_frags.key.slice32(0),
-           doc->key.slice32(0), doc_evacuator, dir_offset(&doc_evacuator->overwrite_dir));
+           doc->key.slice32(0), doc_evacuator, dir_offset(&doc_evacuator->from));
       b->f.unused = 67;
     }
   } else {
@@ -1140,7 +1121,6 @@ StripeSM::evacuateDocReadDone(int event, Event *e)
       b->f.unused = 77;
       goto Ldone;
     }
-    doc_evacuator->key          = ek->key;
     doc_evacuator->earliest_key = ek->earliest_key;
     DDbg(dbg_ctl_cache_evac, "evacuateDocReadDone key: %X earliest: %X", ek->key.slice32(0), ek->earliest_key.slice32(0));
     b->f.unused = 87;
@@ -1156,7 +1136,7 @@ StripeSM::evacuateDocReadDone(int event, Event *e)
   }
   return evacuateWrite(doc_evacuator, event, e);
 Ldone:
-  free_CacheEvacuateDocVC(doc_evacuator);
+  delete doc_evacuator;
   doc_evacuator = nullptr;
   return aggWrite(event, e);
 }
@@ -1200,12 +1180,12 @@ evacuate_fragments(CacheKey *key, CacheKey *earliest_key, int force, StripeSM *s
 }
 
 int
-StripeSM::evacuateWrite(CacheEvacuateDocVC *evacuator, int event, Event *e)
+StripeSM::evacuateWrite(StripeEvacuator *evacuator, int event, Event *e)
 {
   // push to front of aggregation write list, so it is written first
 
-  StripeWrite *write = &evacuator->stripe_write;
-  write->size        = round_to_approx_size((reinterpret_cast<Doc *>(evacuator->buf->data()))->len);
+  StripeWrite *write = &evacuator->write;
+  write->size        = round_to_approx_size((reinterpret_cast<Doc *>(write->copy->data()))->len);
   this->_write_buffer.add_bytes_pending_aggregation(write->size);
   /* insert the evacuator after all the other evacuators */
   StripeWrite *cur   = this->_write_buffer.get_pending_writers().head;

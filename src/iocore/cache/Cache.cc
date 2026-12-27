@@ -23,7 +23,6 @@
 
 // Cache Inspector and State Pages
 
-#include "CacheEvacuateDocVC.h"
 #include "CacheVC.h"
 #include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
@@ -86,22 +85,21 @@ int     cache_config_persist_bad_disks                   = false;
 
 // Globals
 
-CacheStatsBlock                           cache_rsb;
-Cache                                    *theCache = nullptr;
-std::vector<std::unique_ptr<CacheDisk>>   gdisks;
-int                                       gndisks                                      = 0;
-Cache                                    *caches[NUM_CACHE_FRAG_TYPES]                 = {nullptr};
-CacheAlternateCodec const                *cache_alternate_codecs[NUM_CACHE_FRAG_TYPES] = {nullptr};
-CacheStore                               *cache_stores[NUM_CACHE_FRAG_TYPES]           = {nullptr};
-Store                                     theCacheStore;
-StripeSM                                **gstripes  = nullptr;
-std::atomic<int>                          gnstripes = 0;
-ClassAllocator<CacheVC, false>            cacheVConnectionAllocator("cacheVConnection");
-ClassAllocator<CacheEvacuateDocVC, false> cacheEvacuateDocVConnectionAllocator("cacheEvacuateDocVC");
-ClassAllocator<EvacuationBlock, false>    evacuationBlockAllocator("evacuationBlock");
-ClassAllocator<CacheRemoveCont, false>    cacheRemoveContAllocator("cacheRemoveCont");
-ClassAllocator<EvacuationKey, false>      evacuationKeyAllocator("evacuationKey");
-std::unordered_set<std::string>           known_bad_disks;
+CacheStatsBlock                         cache_rsb;
+Cache                                  *theCache = nullptr;
+std::vector<std::unique_ptr<CacheDisk>> gdisks;
+int                                     gndisks                                      = 0;
+Cache                                  *caches[NUM_CACHE_FRAG_TYPES]                 = {nullptr};
+CacheAlternateCodec const              *cache_alternate_codecs[NUM_CACHE_FRAG_TYPES] = {nullptr};
+CacheStore                             *cache_stores[NUM_CACHE_FRAG_TYPES]           = {nullptr};
+Store                                   theCacheStore;
+StripeSM                              **gstripes  = nullptr;
+std::atomic<int>                        gnstripes = 0;
+ClassAllocator<CacheVC, false>          cacheVConnectionAllocator("cacheVConnection");
+ClassAllocator<EvacuationBlock, false>  evacuationBlockAllocator("evacuationBlock");
+ClassAllocator<CacheRemoveCont, false>  cacheRemoveContAllocator("cacheRemoveCont");
+ClassAllocator<EvacuationKey, false>    evacuationKeyAllocator("evacuationKey");
+std::unordered_set<std::string>         known_bad_disks;
 // Process-lifetime singleton: allocated during cache init and intentionally never freed.
 CacheHostRecord *default_volumes_host_rec = nullptr;
 

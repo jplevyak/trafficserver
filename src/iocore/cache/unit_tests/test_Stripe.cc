@@ -270,9 +270,9 @@ TEST_CASE("aggWrite behavior with a write")
   }
 }
 
-// The buf of an evacuator must contain a Doc object including headers and data.
-// We don't use a CacheEvacuateDocVC because the behavior under test depends
-// only on the evacuator being set.
+// The copy of an evacuator must contain a Doc object including headers and data.
+// We don't use a StripeEvacuator because the behavior under test depends only
+// on the evacuator being set.
 TEST_CASE("aggWrite behavior with an evacuator")
 {
   CacheDisk disk;
@@ -292,9 +292,9 @@ TEST_CASE("aggWrite behavior with an evacuator")
   std::memcpy(source, &doc, sizeof(doc));
   std::memcpy(source + sizeof(Doc), yay, 4);
   vc.set_test_data(source, sizeof(Doc) + 4);
-  dir_clear(&vc.overwrite_dir);
   StripeWrite write;
   write.evacuator = &vc;
+  write.copy      = vc.buf;
   write.size      = stripe.round_to_approx_size(doc.len);
   stripe.get_pending_writers().enqueue(&write);
 

@@ -680,7 +680,7 @@ CacheVC::openWriteOverwrite(int event, Event *e)
     if (!lock.is_locked()) {
       VC_LOCK_RETRY_EVENT();
     }
-    od->first_ref = this->take_fragment();
+    od->first_ref = od->current(this->take_fragment());
     first_buf     = buf;
   }
   fragment_read.status = FragmentStatus::NONE;
@@ -722,7 +722,7 @@ CacheVC::openWriteStartDone(int event, Event *e)
     }
 
     if (fragment_read.status == FragmentStatus::FOUND) {
-      FragmentRef const ref = this->take_fragment();
+      FragmentRef const ref = od->current(this->take_fragment());
       Doc              *doc = reinterpret_cast<Doc *>(buf->data());
       if (!doc->hlen || this->load_alternates(write_vector, doc, buf.object()) != doc->hlen) {
         err = ECACHE_BAD_META_DATA;

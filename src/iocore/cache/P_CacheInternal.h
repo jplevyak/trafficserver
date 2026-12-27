@@ -29,7 +29,6 @@
 #include "tsutil/Metrics.h"
 
 #include "CacheVC.h"
-#include "CacheEvacuateDocVC.h"
 
 struct EvacuationBlock;
 
@@ -211,12 +210,10 @@ struct CacheRemoveCont : public Continuation {
 };
 
 // Global Data
-extern ClassAllocator<CacheVC, false>            cacheVConnectionAllocator;
-extern ClassAllocator<CacheEvacuateDocVC, false> cacheEvacuateDocVConnectionAllocator;
+extern ClassAllocator<CacheVC, false> cacheVConnectionAllocator;
 // Function Prototypes
-int                 cache_write(CacheVC *, CacheAlternateVector *);
-int                 get_alternate_index(CacheAlternateVector *cache_vector, CacheKey key);
-CacheEvacuateDocVC *new_DocEvacuator(int nbytes, StripeSM *stripe);
+int cache_write(CacheVC *, CacheAlternateVector *);
+int get_alternate_index(CacheAlternateVector *cache_vector, CacheKey key);
 
 struct AIO_failure_handler : public Continuation {
   int handle_disk_failure(int event, void *data);
@@ -305,14 +302,6 @@ free_CacheVC(CacheVC *cont)
 {
   free_CacheVCCommon(cont);
   THREAD_FREE(cont, cacheVConnectionAllocator, this_thread());
-  return EVENT_DONE;
-}
-
-inline int
-free_CacheEvacuateDocVC(CacheEvacuateDocVC *cont)
-{
-  free_CacheVCCommon(cont);
-  THREAD_FREE(cont, cacheEvacuateDocVConnectionAllocator, this_thread());
   return EVENT_DONE;
 }
 

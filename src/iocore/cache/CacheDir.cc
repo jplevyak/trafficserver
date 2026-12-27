@@ -26,6 +26,7 @@
 #include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
 #include "PreservationTable.h"
+#include "StripeEvacuator.h"
 #include "Stripe.h"
 
 #include "tscore/hugepages.h"
@@ -101,6 +102,8 @@ OpenDir::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
   od->reading_vec           = false;
   od->writing_vec           = false;
   od->first_ref             = {};
+  od->moved_from            = {};
+  od->moved_to              = {};
   cont->od                  = od;
   cont->write_vector        = &od->vector;
   bucket[b].push(od);
@@ -137,6 +140,23 @@ OpenDir::open_read(const CryptoHash *key) const
     }
   }
   return nullptr;
+}
+
+void
+OpenDir::head_moved(CacheKey const &key, FragmentRef from, FragmentRef to)
+{
+  OpenDirEntry *od = this->open_read(&key);
+  if (!od) {
+    return;
+  }
+  // A writer can have replaced the head that was moved, or can have yet to load it.
+  for (FragmentRef *ref : {&od->first_ref, &od->single_doc_ref}) {
+    if (*ref == from) {
+      *ref = to;
+    }
+  }
+  od->moved_from = from;
+  od->moved_to   = to;
 }
 
 //
@@ -863,7 +883,7 @@ dir_lookaside_cleanup(StripeSM *stripe)
         DDbg(dbg_ctl_dir_lookaside, "cleanup %X %X cleaned up", b->evac_frags.earliest_key.slice32(0),
              b->evac_frags.earliest_key.slice32(1));
         i.remove(b);
-        free_CacheEvacuateDocVC(b->earliest_evacuator);
+        delete b->earliest_evacuator;
         free_EvacuationBlock(b);
         b = nb;
         goto Lagain;

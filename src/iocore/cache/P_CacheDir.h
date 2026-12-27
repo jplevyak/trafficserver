@@ -43,7 +43,6 @@ class Stripe;
 class StripeSM;
 struct InterimCacheVol;
 struct CacheVC;
-class CacheEvacuateDocVC;
 
 /*
   Directory layout
@@ -236,12 +235,14 @@ struct OpenDirEntry {
   FragmentRef single_doc_ref;                      // The head that has the resident alternate.
   FragmentRef first_ref;                           // The head as it is stored. If empty, a new one is
                                                    // published, otherwise this one is replaced.
-  uint16_t num_writers;                            // num of current writers
-  uint16_t max_writers;                            // max number of simultaneous writers allowed
-  bool     dont_update_directory;                  // if set, the head is not published.
-  bool     move_resident_alt;                      // if set, single_doc_ref is published by its own key.
-  bool     reading_vec;                            // somebody is currently reading the vector
-  bool     writing_vec;                            // somebody is currently writing the vector
+  FragmentRef moved_from;                          // The head that was moved last, if any was since there are writers,
+  FragmentRef moved_to;                            // and what it is now.
+  uint16_t    num_writers;                         // num of current writers
+  uint16_t    max_writers;                         // max number of simultaneous writers allowed
+  bool        dont_update_directory;               // if set, the head is not published.
+  bool        move_resident_alt;                   // if set, single_doc_ref is published by its own key.
+  bool        reading_vec;                         // somebody is currently reading the vector
+  bool        writing_vec;                         // somebody is currently writing the vector
 
   LINK(OpenDirEntry, link);
 
@@ -249,6 +250,13 @@ struct OpenDirEntry {
   has_multiple_writers()
   {
     return num_writers > 1;
+  }
+
+  /// What a head that was read is now, as it can be moved before the writer that read it has the lock again.
+  FragmentRef
+  current(FragmentRef ref) const
+  {
+    return ref == moved_from ? moved_to : ref;
   }
 };
 
@@ -259,7 +267,8 @@ enum class Presence {
   UNKNOWN, ///< It takes the stripe lock to know.
 };
 
-struct OpenDir {
+/// The objects that have writers. Its lock is that of the stripe.
+struct OpenDir final : public FragmentMoveListener {
   DLL<OpenDirEntry> bucket[OPEN_DIR_BUCKETS];
 
   /// The number of entries whose key has each index_of() value. Changed with the stripe lock, read without.
@@ -281,6 +290,8 @@ struct OpenDir {
   int           open_write(CacheVC *c, int allow_if_writers, int max_writers);
   int           close_write(CacheVC *c);
   OpenDirEntry *open_read(const CryptoHash *key) const;
+
+  void head_moved(CacheKey const &key, FragmentRef from, FragmentRef to) override;
 };
 
 /** Writes the directories of its stripes to disk, one stripe after another.

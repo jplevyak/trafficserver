@@ -58,7 +58,7 @@
 
 struct Cache;
 struct StripeInitInfo;
-class CacheEvacuateDocVC;
+class StripeEvacuator;
 class RamCache;
 
 /**
@@ -133,10 +133,10 @@ public:
 
   OpenDir              open_dir;
   RamCache            *ram_cache = nullptr;
-  StripeEngine         stripe_engine{this};
+  StripeEngine         stripe_engine{this, &open_dir};
   FragmentEngine      *fragments = &stripe_engine; ///< Where the fragments of objects are read from.
   DLL<EvacuationBlock> lookaside[LOOKASIDE_SIZE];
-  CacheEvacuateDocVC  *doc_evacuator = nullptr;
+  StripeEvacuator     *doc_evacuator = nullptr; ///< For the fragment that is being read so that it can be moved.
 
   StripeInitInfo *init_info = nullptr;
 
@@ -206,7 +206,7 @@ public:
    * mutually-exclusive post-handling based on its type:
    *
    *     - sync: inserted into sync queue
-   *     - evacuator: handler invoked - probably evacuateDocDone
+   *     - evacuator: handler invoked
    *     - otherwise: inserted into tocall for handler to be scheduled later
    *
    * @param tocall Out parameter; a queue of writes with handlers that need to
@@ -216,7 +216,7 @@ public:
   void aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &tocall);
   void agg_wrap();
 
-  int evacuateWrite(CacheEvacuateDocVC *evacuator, int event, Event *e);
+  int evacuateWrite(StripeEvacuator *evacuator, int event, Event *e);
   int evacuateDocReadDone(int event, Event *e);
 
   int evac_range(off_t start, off_t end, int evac_phase);
