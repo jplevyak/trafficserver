@@ -22,6 +22,7 @@
  */
 
 #include "main.h"
+#include "stripe_lock_holder.h"
 #include "test_doubles.h"
 
 #include "../P_CacheInternal.h"
@@ -47,12 +48,13 @@ struct TestStripe {
   TestStripe()
   {
     for (CacheStatsBlock *rsb : {&cache_rsb, &vol.vol_rsb}) {
-      rsb->direntries_used = ts::Metrics::Gauge::createPtr("unit_test.direntries.used");
+      rsb->direntries_used     = ts::Metrics::Gauge::createPtr("unit_test.direntries.used");
+      rsb->directory_collision = ts::Metrics::Counter::createPtr("unit_test.directory_collision");
     }
     sm.cache_vol = &vol;
     sm.clear_dir();
     // Makes the entries from entry() valid, and those from stale_entry() not.
-    sm.directory.header->agg_pos = sm.directory.header->write_pos += 1024;
+    sm.directory.header->agg_pos = sm.directory.header->write_pos += 8 * CACHE_BLOCK_SIZE;
     sm.publish_position();
     REQUIRE(sm.directory.segments == 1);
   }
@@ -126,6 +128,7 @@ public:
   void
   open()
   {
+    OpenDir::Lock lock{_stripe.open_dir, _vc.first_key};
     ink_release_assert(_stripe.open_dir.open_write(&_vc, true, 10));
   }
 
@@ -255,6 +258,101 @@ TEST_CASE("A key with nothing stored or being written is absent")
     CHECK(!is_absent(sm, key));
     dir_set_next(last, 0);
   }
+}
+
+TEST_CASE("A writer replaces the head that it read, whatever has become of that")
+{
+  TestStripe        stripe;
+  StripeSM         &sm        = stripe.sm;
+  Directory        &dir       = sm.directory;
+  FragmentEngine   &fragments = *sm.fragments;
+  CacheKey const    key       = key_for(stripe, 3, 0x123, 7);
+  CacheKey const    body      = key_for(stripe, 4, 0x124, 7);
+  Dir const         old_entry{stripe.entry(1)}, moved_entry{stripe.entry(2)}, new_entry{stripe.entry(3)};
+  FragmentRef const old_head = StripeEngine::ref_to(old_entry), new_head = StripeEngine::ref_to(new_entry);
+
+  auto const entries_of = [&](CacheKey const &k) {
+    SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+    std::vector<int64_t> offsets;
+    Dir                  entry;
+    Dir const           *last = nullptr;
+    while (dir.probe(&k, &sm, &entry, &last)) {
+      offsets.push_back(dir_offset(&entry));
+    }
+    return offsets;
+  };
+  auto const change = [&](auto f) {
+    SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+    f();
+  };
+  using Offsets = std::vector<int64_t>;
+
+  Writer writer{sm, key};
+  writer.open();
+  change([&] { dir.insert(&key, &sm, &old_entry); });
+
+  SECTION("it is there")
+  {
+    CHECK(fragments.publish(key, {
+                                   {key, new_head, old_head, true},
+                                   {body, old_head}
+    }) == PublishStatus::DONE);
+    CHECK(entries_of(key) == Offsets{3});
+    CHECK(entries_of(body) == Offsets{1});
+  }
+
+  SECTION("it was moved")
+  {
+    change([&] {
+      REQUIRE(dir.overwrite(&key, &sm, &moved_entry, &old_entry));
+      sm.stripe_engine.tell_moved(key, old_entry, moved_entry);
+    });
+    CHECK(fragments.publish(key, {
+                                   {key, new_head, old_head, true},
+                                   {body, old_head}
+    }) == PublishStatus::DONE);
+    CHECK(entries_of(key) == Offsets{3});
+    CHECK(entries_of(body) == Offsets{2});
+  }
+
+  SECTION("it is gone")
+  {
+    change([&] { dir.remove(&key, &sm, &old_entry); });
+    CHECK(fragments.publish(key, {
+                                   {key, new_head, old_head, true},
+                                   {body, old_head}
+    }) == PublishStatus::REFUSED);
+    CHECK(entries_of(key).empty());
+    CHECK(entries_of(body).empty());
+    CHECK(fragments.publish(key, {
+                                   {key, new_head, old_head}
+    }) == PublishStatus::DONE);
+    CHECK(entries_of(key) == Offsets{3});
+  }
+
+  SECTION("it is to be removed")
+  {
+    CHECK(fragments.publish(key, {
+                                   {key, {}, old_head, true}
+    }) == PublishStatus::DONE);
+    CHECK(entries_of(key).empty());
+    CHECK(fragments.publish(key, {
+                                   {key, {}, old_head, true}
+    }) == PublishStatus::REFUSED);
+  }
+
+  SECTION("the stripe is busy")
+  {
+    StripeLockHolder holder(sm.mutex.get());
+    REQUIRE(holder.held());
+    CHECK(fragments.publish(key, {
+                                   {key, new_head, old_head}
+    }) == PublishStatus::BUSY);
+    holder.release();
+    CHECK(entries_of(key) == Offsets{1});
+  }
+
+  writer.close();
 }
 
 // Readers never hold the lock here, and the writer only changes the few buckets that they read.

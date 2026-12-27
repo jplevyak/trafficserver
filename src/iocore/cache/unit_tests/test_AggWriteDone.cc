@@ -107,8 +107,11 @@ public:
     // A writer inserts its entry as soon as its doc is in the buffer, before the disk write completes.
     std::array<FragmentRef, 3> refs;
     for (std::size_t i = 0; i < writers.size(); ++i) {
-      refs[i] = StripeEngine::ref_to(writes[i]->dir);
-      stripe->fragments->publish(*registered_key(writers[i]), refs[i]);
+      refs[i]             = StripeEngine::ref_to(writes[i]->dir);
+      CacheKey const &key = *registered_key(writers[i]);
+      REQUIRE(stripe->fragments->publish(key, {
+                                                {key, refs[i]}
+      }) == PublishStatus::DONE);
     }
 
     int64_t used_before     = ts::Metrics::Gauge::load(cache_rsb.direntries_used);
@@ -128,7 +131,10 @@ public:
     CHECK(ts::Metrics::Gauge::load(stripe->cache_vol->vol_rsb.direntries_used) ==
           vol_used_before - static_cast<int64_t>(writers.size()));
     for (std::size_t i = 0; i < writers.size(); ++i) {
-      CHECK(!stripe->fragments->remove(*registered_key(writers[i]), refs[i]));
+      CacheKey const &key = *registered_key(writers[i]);
+      CHECK(stripe->fragments->publish(key, {
+                                              {key, {}, refs[i], true}
+      }) == PublishStatus::REFUSED);
     }
 
     stripe->agg_wrap();

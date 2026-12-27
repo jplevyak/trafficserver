@@ -72,13 +72,9 @@ int
 CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
   cancel_trigger();
-  if (od->reading_vec || od->writing_vec) {
-    VC_SCHED_LOCK_RETRY();
-  }
-  int ret = 0;
   {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked() || od->writing_vec) {
+    OpenDir::Lock lock{stripe->open_dir, first_key};
+    if (od->reading_vec || od->writing_vec) {
       VC_SCHED_LOCK_RETRY();
     }
 
@@ -95,18 +91,23 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
           write_vector->remove(alternate_index, true);
           alternate_index = CACHE_ALT_REMOVED;
           if (!write_vector->count()) {
-            stripe->fragments->remove(first_key, od->first_ref);
+            od->writing_vec = true;
+            lock.release();
+            SET_HANDLER(&CacheVC::openWriteRemoveHead);
+            return openWriteRemoveHead(EVENT_IMMEDIATE, nullptr);
           }
         }
         // the alternate is not there any more. somebody might have
         // deleted it. Just close this writer
-        if (alternate_index != CACHE_ALT_REMOVED || !write_vector->count()) {
+        if (alternate_index != CACHE_ALT_REMOVED) {
+          lock.release();
           SET_HANDLER(&CacheVC::openWriteCloseDir);
           return openWriteCloseDir(EVENT_IMMEDIATE, nullptr);
         }
       } else if (alternate_index < 0 && !total_len && !f.allow_empty_doc) {
         // These headers are for a body that has been replaced or evicted, or whose writer aborted. An alternate made of them
         // would name a body that is not part of this object.
+        lock.release();
         SET_HANDLER(&CacheVC::openWriteCloseDir);
         return openWriteCloseDir(EVENT_IMMEDIATE, nullptr);
       }
@@ -177,13 +178,67 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     od->writing_vec = true;
     f.use_first_key = 1;
     SET_HANDLER(&CacheVC::openWriteCloseHeadDone);
-    ret = do_write_call();
+    // From here on nobody else changes the vector, so the engine can use it without the lock.
+    this->prepare_write();
   }
-  if (ret == EVENT_RETURN) {
-    return handleEvent(AIO_EVENT_DONE, nullptr);
-  }
-  return ret;
+  return write_prepared();
 }
+
+/// Remove the head, which has no alternates left.
+int
+CacheVC::openWriteRemoveHead(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
+{
+  cancel_trigger();
+  FragmentRef head;
+  {
+    OpenDir::Lock lock{stripe->open_dir, first_key};
+    head = od->first_ref;
+  }
+  if (head && stripe->fragments->publish(first_key, {
+                                                      {first_key, {}, head}
+  }) == PublishStatus::BUSY) {
+    VC_SCHED_LOCK_RETRY();
+  }
+  {
+    OpenDir::Lock lock{stripe->open_dir, first_key};
+    od->first_ref   = {};
+    od->writing_vec = false;
+  }
+  SET_HANDLER(&CacheVC::openWriteCloseDir);
+  return openWriteCloseDir(EVENT_IMMEDIATE, nullptr);
+}
+
+PublishStatus
+CacheVC::publish_head(bool needs_old)
+{
+  FragmentChange head{first_key, fragment_write.ref, {}, needs_old};
+  FragmentChange body;
+  {
+    OpenDir::Lock lock{stripe->open_dir, first_key};
+    if (od->dont_update_directory) {
+      return PublishStatus::REFUSED;
+    }
+    od->is_publishing = true;
+    head.old          = od->first_ref;
+    if (od->first_ref && od->move_resident_alt) {
+      body.key = od->single_doc_key;
+      body.ref = od->single_doc_ref;
+    }
+  }
+  FragmentEngine     *fragments = stripe->fragments;
+  PublishStatus const status    = body.ref ? fragments->publish(first_key, {head, body}) : fragments->publish(first_key, {head});
+
+  OpenDir::Lock lock{stripe->open_dir, first_key};
+  od->is_publishing = false;
+  if (status == PublishStatus::DONE) {
+    od->first_ref = od->current(fragment_write.ref);
+    if (body.ref) {
+      od->move_resident_alt = false;
+    }
+  }
+  return status;
+}
+
 /*
    The following fields of the CacheVC are used when writing down a fragment.
    Make sure that each of the fields is set to a valid value before calling
@@ -270,14 +325,13 @@ CacheVC::prepare_write()
   fragment_write = std::move(write);
 }
 
+/// Have the fragment that prepare_write() set up stored, and go on once it is.
 int
-CacheVC::do_write_call()
+CacheVC::write_prepared()
 {
-  // plain write case
   ink_assert(!trigger);
 
   set_agg_write_in_progress();
-  this->prepare_write();
 
   bool max_doc_error = (cache_config_max_doc_size && (cache_config_max_doc_size < vio.ndone ||
                                                       (vio.nbytes != INT64_MAX && (cache_config_max_doc_size < vio.nbytes))));
@@ -290,17 +344,15 @@ CacheVC::do_write_call()
     return EVENT_CONT;
   }
   this->finish_write();
-  return EVENT_RETURN;
+  return handleEvent(FRAGMENT_EVENT_STORED, nullptr);
 }
 
 int
 CacheVC::do_write()
 {
   cancel_trigger();
-  if (this->do_write_call() == EVENT_RETURN) {
-    return handleEvent(FRAGMENT_EVENT_STORED, nullptr);
-  }
-  return EVENT_CONT;
+  this->prepare_write();
+  return this->write_prepared();
 }
 
 int
@@ -326,9 +378,14 @@ CacheVC::finish_write()
   }
 }
 
-void
+bool
 CacheVC::add_body_fragment()
 {
+  if (stripe->fragments->publish(first_key, {
+                                              {key, fragment_write.ref}
+  }) == PublishStatus::BUSY) {
+    return false;
+  }
   // Needed in case the writer aborts.
   if (!fragment) {
     ink_assert(key == earliest_key);
@@ -342,30 +399,28 @@ CacheVC::add_body_fragment()
   }
   ++fragment;
   write_pos += write_len;
-  stripe->fragments->publish(key, fragment_write.ref);
   DDbg(dbg_ctl_cache_insert, "WriteDone: %X, %X, %d", key.slice32(0), first_key.slice32(0), write_len);
   blocks = iobufferblock_skip(blocks.get(), &offset, &length, write_len);
   next_CacheKey(&key, &key);
+  return true;
 }
 
 int
 CacheVC::openWriteCloseDir(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
   cancel_trigger();
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      SET_HANDLER(&CacheVC::openWriteCloseDir);
-      ink_assert(!is_io_in_progress());
-      VC_SCHED_LOCK_RETRY();
-    }
-    ATS_PROBE6(cache_rww_writer_close, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), closed,
-               static_cast<int>(f.readers), total_len);
-    stripe->close_write(this);
-    if (closed < 0 && fragment) {
-      stripe->fragments->remove(earliest_key, earliest_ref);
-    }
+  // Before this leaves, as a reader that finds the start of the body after that takes the object to be complete.
+  if (closed < 0 && fragment &&
+      stripe->fragments->publish(first_key, {
+                                              {earliest_key, {}, earliest_ref}
+  }) == PublishStatus::BUSY) {
+    SET_HANDLER(&CacheVC::openWriteCloseDir);
+    ink_assert(!is_io_in_progress());
+    VC_SCHED_LOCK_RETRY();
   }
+  ATS_PROBE6(cache_rww_writer_close, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), closed,
+             static_cast<int>(f.readers), total_len);
+  stripe->close_write(this);
   if (dbg_ctl_cache_update.on()) {
     if (f.update && closed > 0) {
       if (!total_len && !f.allow_empty_doc && alternate_index != CACHE_ALT_REMOVED) {
@@ -409,42 +464,32 @@ CacheVC::openWriteCloseHeadDone(int event, Event *e)
   } else if (is_io_in_progress()) {
     return EVENT_CONT;
   }
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
+  if (io.ok()) {
+    ink_assert(f.use_first_key);
+    PublishStatus const status = this->publish_head(false);
+    if (status == PublishStatus::BUSY) {
       VC_LOCK_RETRY_EVENT();
     }
+    OpenDir::Lock lock{stripe->open_dir, first_key};
+    if (status == PublishStatus::DONE && has_alternates(frag_type) && f.single_fragment) {
+      // fragment is tied to the vector
+      od->move_resident_alt = true;
+      if (!f.rewrite_resident_alt) {
+        od->single_doc_key = earliest_key;
+      }
+      od->single_doc_ref = od->first_ref;
+    }
     od->writing_vec = false;
-    if (!io.ok()) {
-      // Another writer of this object stores all of its alternates, so take out one whose body is not stored. A header-only
-      // update can stay, as its body was there before.
-      if (alternate_index >= 0 && (total_len || !f.update)) {
-        write_vector->remove(alternate_index, true);
-        alternate.clear();
-      }
-      goto Lclose;
+  } else {
+    OpenDir::Lock lock{stripe->open_dir, first_key};
+    // Another writer of this object stores all of its alternates, so take out one whose body is not stored. A header-only
+    // update can stay, as its body was there before.
+    if (alternate_index >= 0 && (total_len || !f.update)) {
+      write_vector->remove(alternate_index, true);
+      alternate.clear();
     }
-    ink_assert(f.use_first_key);
-    if (!od->dont_update_directory) {
-      FragmentEngine *fragments = stripe->fragments;
-      fragments->publish(first_key, fragment_write.ref, od->first_ref);
-      // publish moved resident alternate
-      if (od->first_ref && od->move_resident_alt) {
-        fragments->publish(od->single_doc_key, od->single_doc_ref);
-        od->move_resident_alt = false;
-      }
-      od->first_ref = fragment_write.ref;
-      if (has_alternates(frag_type) && f.single_fragment) {
-        // fragment is tied to the vector
-        od->move_resident_alt = true;
-        if (!f.rewrite_resident_alt) {
-          od->single_doc_key = earliest_key;
-        }
-        od->single_doc_ref = fragment_write.ref;
-      }
-    }
+    od->writing_vec = false;
   }
-Lclose:
   return openWriteCloseDir(event, e);
 }
 
@@ -476,7 +521,6 @@ CacheVC::openWriteCloseHead(int event, Event *e)
 int
 CacheVC::openWriteCloseDataDone(int event, Event *e)
 {
-  int ret = 0;
   cancel_trigger();
 
   if (event == AIO_EVENT_DONE) {
@@ -487,27 +531,18 @@ CacheVC::openWriteCloseDataDone(int event, Event *e)
   if (!io.ok()) {
     return openWriteCloseDir(event, e);
   }
-  {
-    STRIPE_TRY_LOCK(lock, stripe, this_ethread());
-    if (!lock.is_locked()) {
-      VC_LOCK_RETRY_EVENT();
-    }
-    this->add_body_fragment();
-    if (length) {
-      write_len = length;
-      if (write_len > MAX_FRAG_SIZE) {
-        write_len = MAX_FRAG_SIZE;
-      }
-      if ((ret = do_write_call()) == EVENT_RETURN) {
-        goto Lcallreturn;
-      }
-      return ret;
-    }
-    f.data_done = 1;
-    return openWriteCloseHead(event, e); // must be called under vol lock from here
+  if (!this->add_body_fragment()) {
+    VC_LOCK_RETRY_EVENT();
   }
-Lcallreturn:
-  return handleEvent(AIO_EVENT_DONE, nullptr);
+  if (length) {
+    write_len = length;
+    if (write_len > MAX_FRAG_SIZE) {
+      write_len = MAX_FRAG_SIZE;
+    }
+    return do_write();
+  }
+  f.data_done = 1;
+  return openWriteCloseHead(event, e);
 }
 
 int
@@ -567,12 +602,8 @@ CacheVC::openWriteWriteDone(int event, Event *e)
     SET_HANDLER(&CacheVC::openWriteMain);
     return calluser(VC_EVENT_ERROR);
   }
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      VC_LOCK_RETRY_EVENT();
-    }
-    this->add_body_fragment();
+  if (!this->add_body_fragment()) {
+    VC_LOCK_RETRY_EVENT();
   }
   if (closed) {
     return die();
@@ -682,10 +713,7 @@ CacheVC::openWriteOverwrite(int event, Event *e)
     return EVENT_CONT;
   }
   if (fragment_read.status == FragmentStatus::FOUND) {
-    STRIPE_TRY_LOCK(lock, stripe, this_ethread());
-    if (!lock.is_locked()) {
-      VC_LOCK_RETRY_EVENT();
-    }
+    OpenDir::Lock lock{stripe->open_dir, first_key};
     od->first_ref = od->current(this->take_fragment());
     first_buf     = buf;
   }
@@ -701,32 +729,14 @@ CacheVC::openWriteStartDone(int event, Event *e)
 {
   intptr_t err = ECACHE_NO_DOC;
   cancel_trigger();
+  if (!this->read_fragment(first_key, FragmentKind::HEAD)) {
+    return EVENT_CONT;
+  }
   {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      VC_LOCK_RETRY_EVENT();
-    }
-
-    if (_action.cancelled && (!od || !od->has_multiple_writers())) {
+    OpenDir::Lock lock{stripe->open_dir, first_key};
+    if (_action.cancelled && !od->has_multiple_writers()) {
       goto Lcancel;
     }
-
-    int if_writers = f.allow_multiple_writers;
-    if (!od) {
-      if ((err = stripe->open_write(this, if_writers, cache_config_http_max_alts > 1 ? cache_config_http_max_alts : 0)) > 0) {
-        goto Lfailure;
-      }
-      if (od->has_multiple_writers()) {
-        MUTEX_RELEASE(lock);
-        SET_HANDLER(&CacheVC::openWriteMain);
-        return callcont(CACHE_EVENT_OPEN_WRITE);
-      }
-    }
-    od->reading_vec = true;
-    if (!this->read_fragment(first_key, FragmentKind::HEAD)) {
-      return EVENT_CONT;
-    }
-
     if (fragment_read.status == FragmentStatus::FOUND) {
       FragmentRef const ref = od->current(this->take_fragment());
       Doc              *doc = reinterpret_cast<Doc *>(buf->data());
@@ -757,8 +767,8 @@ CacheVC::openWriteStartDone(int event, Event *e)
       err = ECACHE_NO_DOC;
       goto Lfailure;
     }
+    od->reading_vec = false;
   }
-  od->reading_vec = false;
   if (_action.cancelled) {
     goto Lcancel;
   }
@@ -769,40 +779,9 @@ Lfailure:
   ts::Metrics::Counter::increment(cache_rsb.status[op_type].failure);
   ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[op_type].failure);
   _action.call_back(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-err));
-Lcancel:
-  if (od) {
-    od->reading_vec = false;
-    return openWriteCloseDir(event, e);
-  } else {
-    return free_CacheVC(this);
-  }
+Lcancel: {
+  OpenDir::Lock lock{stripe->open_dir, first_key};
+  od->reading_vec = false;
 }
-
-// handle lock failures from main Cache::open_write entry points below
-int
-CacheVC::openWriteStartBegin(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
-{
-  intptr_t err;
-  cancel_trigger();
-  if (_action.cancelled) {
-    return free_CacheVC(this);
-  }
-  if (((err = stripe->open_write_lock(this, false, 1)) > 0)) {
-    ts::Metrics::Counter::increment(cache_rsb.status[op_type].failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[op_type].failure);
-    _action.continuation->handleEvent(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-err));
-    free_CacheVC(this);
-    return EVENT_DONE;
-  }
-  if (err < 0) {
-    VC_SCHED_LOCK_RETRY();
-  }
-  if (f.overwrite) {
-    SET_HANDLER(&CacheVC::openWriteOverwrite);
-    return openWriteOverwrite(EVENT_IMMEDIATE, nullptr);
-  } else {
-    // write by key
-    SET_HANDLER(&CacheVC::openWriteMain);
-    return callcont(CACHE_EVENT_OPEN_WRITE);
-  }
+  return openWriteCloseDir(event, e);
 }

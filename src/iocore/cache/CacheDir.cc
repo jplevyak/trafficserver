@@ -76,9 +76,8 @@ ClassAllocator<OpenDirEntry, false> openDirEntryAllocator("openDirEntry");
 int
 OpenDir::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
 {
-  ink_assert(cont->stripe->mutex->thread_holding == this_ethread());
-  unsigned int h = cont->first_key.slice32(0);
-  int          b = h % OPEN_DIR_BUCKETS;
+  ink_assert(Lock::is_held);
+  unsigned int const b = bucket_of(cont->first_key);
   for (OpenDirEntry *d = bucket[b].head; d; d = d->link.next) {
     if (!(d->writers.head->first_key == cont->first_key)) {
       continue;
@@ -101,6 +100,7 @@ OpenDir::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
   od->move_resident_alt     = false;
   od->reading_vec           = false;
   od->writing_vec           = false;
+  od->is_publishing         = false;
   od->first_ref             = {};
   od->moved_from            = {};
   od->moved_to              = {};
@@ -114,13 +114,11 @@ OpenDir::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
 int
 OpenDir::close_write(CacheVC *cont)
 {
-  ink_assert(cont->stripe->mutex->thread_holding == this_ethread());
+  ink_assert(Lock::is_held);
   cont->od->writers.remove(cont);
   cont->od->num_writers--;
   if (!cont->od->writers.head) {
-    unsigned int h = cont->first_key.slice32(0);
-    int          b = h % OPEN_DIR_BUCKETS;
-    bucket[b].remove(cont->od);
+    bucket[bucket_of(cont->first_key)].remove(cont->od);
     occupancy[index_of(cont->first_key)].fetch_sub(1, std::memory_order_release);
     cont->od->vector.clear();
     THREAD_FREE(cont->od, openDirEntryAllocator, cont->mutex->thread_holding);
@@ -132,9 +130,8 @@ OpenDir::close_write(CacheVC *cont)
 OpenDirEntry *
 OpenDir::open_read(const CryptoHash *key) const
 {
-  unsigned int h = key->slice32(0);
-  int          b = h % OPEN_DIR_BUCKETS;
-  for (OpenDirEntry *d = bucket[b].head; d; d = d->link.next) {
+  ink_assert(Lock::is_held);
+  for (OpenDirEntry *d = bucket[bucket_of(*key)].head; d; d = d->link.next) {
     if (d->writers.head->first_key == *key) {
       return d;
     }
@@ -145,6 +142,8 @@ OpenDir::open_read(const CryptoHash *key) const
 void
 OpenDir::head_moved(CacheKey const &key, FragmentRef from, FragmentRef to)
 {
+  // Without the lock, a writer that has just come could be missed, though it still finds the old head.
+  Lock          lock{*this, key};
   OpenDirEntry *od = this->open_read(&key);
   if (!od) {
     return;
@@ -157,6 +156,14 @@ OpenDir::head_moved(CacheKey const &key, FragmentRef from, FragmentRef to)
   }
   od->moved_from = from;
   od->moved_to   = to;
+}
+
+FragmentRef
+OpenDir::current(CacheKey const &key, FragmentRef ref) const
+{
+  Lock                lock{*this, key};
+  OpenDirEntry const *od = this->open_read(&key);
+  return od ? od->current(ref) : ref;
 }
 
 //

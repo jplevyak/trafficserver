@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <ctime>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 class Stripe;
@@ -222,7 +223,7 @@ inline Dir::Dir()
 // INKqa11166 - Cache can not store 2 HTTP alternates simultaneously.
 // To allow this, move the vector from the CacheVC to the OpenDirEntry.
 // Each CacheVC now maintains a pointer to this vector. Adding/Deleting
-// alternates from this vector is done under the StripeSM::lock. The alternate
+// alternates from this vector is done with the OpenDir::Lock of the object. The alternate
 // is deleted/inserted into the vector just before writing the vector disk
 // (CacheVC::updateVector).
 LINK_FORWARD_DECLARATION(CacheVC, opendir_link) // forward declaration
@@ -243,6 +244,7 @@ struct OpenDirEntry {
   bool        move_resident_alt;                   // if set, single_doc_ref is published by its own key.
   bool        reading_vec;                         // somebody is currently reading the vector
   bool        writing_vec;                         // somebody is currently writing the vector
+  bool        is_publishing;                       // the head is being published, so it is too late for dont_update_directory
 
   LINK(OpenDirEntry, link);
 
@@ -267,12 +269,57 @@ enum class Presence {
   UNKNOWN, ///< It takes the stripe lock to know.
 };
 
-/// The objects that have writers. Its lock is that of the stripe.
+/** The objects that have writers.
+
+    A Lock protects each entry, and the state of its object that the writers share.
+ */
 struct OpenDir final : public FragmentMoveListener {
+  /** The lock for the objects of one bucket.
+
+      The stripe takes this while it is locked itself, so never use the stripe or its fragment engine while holding one. Others
+      wait for it without giving up the thread, so do not call a user of the cache either.
+   */
+  class Lock
+  {
+  public:
+    Lock(OpenDir const &dir, CryptoHash const &key) : _lock(dir._locks[bucket_of(key)], std::defer_lock)
+    {
+      ink_assert(!is_held);
+      _lock.lock();
+      is_held = true;
+    }
+    ~Lock()
+    {
+      if (_lock.owns_lock()) {
+        this->release();
+      }
+    }
+    Lock(Lock const &)            = delete;
+    Lock &operator=(Lock const &) = delete;
+
+    void
+    release()
+    {
+      is_held = false;
+      _lock.unlock();
+    }
+
+    static inline thread_local bool is_held = false; ///< Whether this thread has one.
+
+  private:
+    std::unique_lock<std::mutex> _lock;
+  };
+
   DLL<OpenDirEntry> bucket[OPEN_DIR_BUCKETS];
 
-  /// For the keys that have each index_of() value, the number of entries, and above that how many there have ever been. Changed
-  /// with the stripe lock, read without.
+  static unsigned int
+  bucket_of(CryptoHash const &key)
+  {
+    return key.slice32(0) % OPEN_DIR_BUCKETS;
+  }
+
+  /// For the keys that have each index_of() value, the number of entries, and above that how many there have ever been.
+  /// Read without a lock.
   std::atomic<uint64_t> occupancy[OPEN_DIR_OCCUPANCY]{};
 
   static constexpr uint64_t ONE_MORE_EVER = uint64_t{1} << 32;
@@ -308,11 +355,16 @@ struct OpenDir final : public FragmentMoveListener {
     return is_any(this->writers_of(key));
   }
 
+  // The caller has the Lock of the object.
   int           open_write(CacheVC *c, int allow_if_writers, int max_writers);
   int           close_write(CacheVC *c);
   OpenDirEntry *open_read(const CryptoHash *key) const;
 
-  void head_moved(CacheKey const &key, FragmentRef from, FragmentRef to) override;
+  void        head_moved(CacheKey const &key, FragmentRef from, FragmentRef to) override;
+  FragmentRef current(CacheKey const &key, FragmentRef ref) const override;
+
+private:
+  mutable std::mutex _locks[OPEN_DIR_BUCKETS];
 };
 
 /** Writes the directories of its stripes to disk, one stripe after another.

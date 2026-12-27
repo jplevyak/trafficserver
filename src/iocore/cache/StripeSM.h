@@ -157,9 +157,11 @@ public:
 
   int recover_data();
 
-  int           open_write(CacheVC *cont, int allow_if_writers, int max_writers);
-  int           open_write_lock(CacheVC *cont, int allow_if_writers, int max_writers);
-  int           close_write(CacheVC *cont);
+  /// The caller has the OpenDir::Lock of the object. The others here take it.
+  int open_write(CacheVC *cont, int allow_if_writers, int max_writers);
+  int open_write_lock(CacheVC *cont, int allow_if_writers, int max_writers);
+  int close_write(CacheVC *cont);
+  /// The caller has the OpenDir::Lock of the object, and the result is only good while it has that.
   OpenDirEntry *open_read(const CryptoHash *key) const;
 
   /** Look for a directory entry without the stripe lock.
@@ -345,7 +347,6 @@ StripeSM::cancel_trigger()
 inline OpenDirEntry *
 StripeSM::open_read(const CryptoHash *key) const
 {
-  ink_assert(this->is_position_published());
   return open_dir.open_read(key);
 }
 

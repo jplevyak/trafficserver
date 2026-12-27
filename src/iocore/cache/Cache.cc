@@ -491,12 +491,6 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheFragType frag_ty
     free_CacheVC(c);
     return ACTION_RESULT_DONE;
   }
-  if (res < 0) {
-    SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteStartBegin);
-    count_stripe_lock_contention(stripe);
-    c->trigger = CONT_SCHED_LOCK_RETRY(c);
-    return &c->_action;
-  }
   if (!c->f.overwrite) {
     SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteMain);
     c->callcont(CACHE_EVENT_OPEN_WRITE);
@@ -682,44 +676,28 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite c
   c->pin_in_cache = static_cast<uint32_t>(pin_in_cache);
 
   {
-    STRIPE_TRY_LOCK(lock, c->stripe, cont->mutex->thread_holding);
-    if (lock.is_locked()) {
-      if ((err = c->stripe->open_write(c, if_writers, cache_config_http_max_alts > 1 ? cache_config_http_max_alts : 0)) > 0) {
-        goto Lfailure;
-      }
-      // If there are multiple writers, then this one cannot be an update.
-      // Only the first writer can do an update. If that's the case, we can
-      // return success to the state machine now.;
-      if (c->od->has_multiple_writers()) {
-        goto Lmiss;
-      }
-      SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteStartDone);
-      // Until openWriteStartDone has loaded the vector, as others can join once the lock is released.
-      c->od->reading_vec = true;
-      if (!c->read_fragment(*key, FragmentKind::HEAD)) {
-        return &c->_action;
-      }
-      if (c->fragment_read.status == FragmentStatus::ABSENT) {
-        c->fragment_read.status = FragmentStatus::NONE;
-        c->od->reading_vec      = false;
-        if (c->f.update) {
-          // fail update because vector has been GC'd
-          // This situation can also arise in openWriteStartDone
-          err = ECACHE_NO_DOC;
-          goto Lfailure;
-        }
-        // document doesn't exist, begin write
-        goto Lmiss;
-      }
-      // document exists, use its vector
-      goto Lcallreturn;
+    OpenDir::Lock lock{stripe->open_dir, c->first_key};
+    if ((err = stripe->open_write(c, if_writers, cache_config_http_max_alts > 1 ? cache_config_http_max_alts : 0)) > 0) {
+      goto Lfailure;
     }
-    // missed lock
-    SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteStartDone);
-    count_stripe_lock_contention(stripe);
-    CONT_SCHED_LOCK_RETRY(c);
+    // If there are multiple writers, then this one cannot be an update.
+    // Only the first writer can do an update. If that's the case, we can
+    // return success to the state machine now.;
+    if (c->od->has_multiple_writers()) {
+      goto Lmiss;
+    }
+    // Until openWriteStartDone has loaded the vector, as others can join once the lock is released.
+    c->od->reading_vec = true;
+  }
+  SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteStartDone);
+  if (!c->read_fragment(*key, FragmentKind::HEAD)) {
     return &c->_action;
   }
+  // The object exists, so use its vector, or does not, and then this begins with none.
+  if (c->handleEvent(FRAGMENT_EVENT_READ, nullptr) == EVENT_DONE) {
+    return ACTION_RESULT_DONE;
+  }
+  return &c->_action;
 
 Lmiss:
   SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteMain);
@@ -730,18 +708,8 @@ Lfailure:
   ts::Metrics::Counter::increment(cache_rsb.status[c->op_type].failure);
   ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[c->op_type].failure);
   cont->handleEvent(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-err));
-  if (c->od) {
-    c->openWriteCloseDir(EVENT_IMMEDIATE, nullptr);
-    return ACTION_RESULT_DONE;
-  }
   free_CacheVC(c);
   return ACTION_RESULT_DONE;
-
-Lcallreturn:
-  if (c->handleEvent(FRAGMENT_EVENT_READ, nullptr) == EVENT_DONE) {
-    return ACTION_RESULT_DONE;
-  }
-  return &c->_action;
 }
 
 // CacheVConnection

@@ -116,7 +116,7 @@ public:
   int
   n_writers() const
   {
-    SCOPED_MUTEX_LOCK(lock, this->stripe()->mutex, this_ethread());
+    OpenDir::Lock       lock{this->stripe()->open_dir, key.hash};
     OpenDirEntry const *od = this->stripe()->open_read(&key.hash);
     return od ? od->num_writers : 0;
   }

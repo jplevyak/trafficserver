@@ -551,6 +551,7 @@ private:
       // With the lock held already, the abort cannot miss it and put the rest off.
       SCOPED_MUTEX_LOCK(lock, stripe->mutex, this_ethread());
       close_write(ECANCELED);
+      OpenDir::Lock object_lock{stripe->open_dir, key};
       REQUIRE(stripe->open_read(&key) == nullptr);
     }
     _has_aborted = true;
@@ -595,7 +596,7 @@ public:
   wait_until_cached(int /* event ATS_UNUSED */, void * /* e ATS_UNUSED */)
   {
     {
-      SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
+      OpenDir::Lock lock{_stripe->open_dir, _key};
       if (_stripe->open_read(&_key) != nullptr) {
         this_ethread()->schedule_in(this, HRTIME_MSECONDS(5));
         return EVENT_CONT;

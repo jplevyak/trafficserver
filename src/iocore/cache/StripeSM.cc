@@ -1301,7 +1301,7 @@ StripeSM::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
   if (!cont->f.remove) {
     agg_error = (!cont->f.update && fragments->is_behind());
 #ifdef CACHE_AGG_FAIL_RATE
-    agg_error = agg_error || ((uint32_t)mutex->thread_holding->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
+    agg_error = agg_error || ((uint32_t)this_ethread()->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
 #endif
   }
 
@@ -1321,17 +1321,14 @@ StripeSM::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
 int
 StripeSM::open_write_lock(CacheVC *cont, int allow_if_writers, int max_writers)
 {
-  EThread *t = cont->mutex->thread_holding;
-  STRIPE_TRY_LOCK(lock, this, t);
-  if (!lock.is_locked()) {
-    return -1;
-  }
+  OpenDir::Lock lock{open_dir, cont->first_key};
   return open_write(cont, allow_if_writers, max_writers);
 }
 
 int
 StripeSM::close_write(CacheVC *cont)
 {
+  OpenDir::Lock lock{open_dir, cont->first_key};
   return open_dir.close_write(cont);
 }
 

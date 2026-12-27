@@ -126,7 +126,7 @@ CacheVC::openReadFromWriterFailure(int event, Event *e)
 
 /** The alternates a reader can choose from while an object is being written, and the writer of each.
 
-    The alternates are copies, so a reader can select from them without the stripe lock and the writers' locks, which keep
+    The alternates are copies, so a reader can select from them without the lock of the object and the writers' locks, which keep
     the originals alive.
  */
 struct WriterCandidates {
@@ -197,7 +197,7 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
   CacheVC    *w   = nullptr;
   WriterLocks writer_locks(mutex->thread_holding);
 
-  ink_assert(stripe->mutex->thread_holding == mutex->thread_holding && write_vc == nullptr);
+  ink_assert(OpenDir::Lock::is_held && write_vc == nullptr);
 
   if (!od) {
     return EVENT_RETURN;
@@ -284,7 +284,7 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
       return -ECACHE_NO_DOC;
     }
     if (cache_config_select_alternate && policy) {
-      // Selecting must not block under the stripe lock. Copying the alternates is only worth it when it can.
+      // Selecting must not block while the object is locked. Copying the alternates is only worth it when it can.
       if (policy->can_select_block()) {
         for (int i = 0; i < vector.count(); ++i) {
           candidates.add(vector.get(i), find_writer(od, vector.get(i), start_time));
@@ -314,7 +314,7 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
   return EVENT_NONE;
 }
 
-/** Select from the alternates openReadChooseWriter() collected, once the stripe lock is released.
+/** Select from the alternates openReadChooseWriter() collected, once the object is not locked.
 
     The writer chosen may finish while this runs, so openReadFromWriter() starts over with write_vc set, as it does after a
     retry, and checks that the writer is still there.
@@ -322,7 +322,7 @@ CacheVC::openReadChooseWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSE
 int
 CacheVC::openReadSelectWriter(WriterCandidates &candidates)
 {
-  ink_assert(stripe->mutex->thread_holding != this_ethread());
+  ink_assert(!OpenDir::Lock::is_held);
 
   alternate_index = policy->select(candidates.alternates.view());
   if (alternate_index < 0) {
@@ -357,31 +357,26 @@ CacheVC::openReadFromWriter(int event, Event *e)
     od = nullptr; // only open for read so no need to close
     return free_CacheVC(this);
   }
-  STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-  if (!lock.is_locked()) {
-    VC_SCHED_LOCK_RETRY();
-  }
-  od = stripe->open_read(&first_key); // recheck in case the lock failed
+  OpenDir::Lock lock{stripe->open_dir, first_key};
+  od = stripe->open_read(&first_key); // The writer can have left since this was called.
   if (!od) {
-    MUTEX_RELEASE(lock);
+    lock.release();
     write_vc = nullptr;
     SET_HANDLER(&CacheVC::openReadStartHead);
     return openReadStartHead(event, e);
-  } else {
-    ink_assert(od == stripe->open_read(&first_key));
   }
   if (!write_vc) {
     WriterCandidates candidates;
     int              ret = openReadChooseWriter(event, e, candidates);
     if (ret == EVENT_SELECT_WRITER) {
-      MUTEX_RELEASE(lock);
+      lock.release();
       return openReadSelectWriter(candidates);
     } else if (ret < 0) {
-      MUTEX_RELEASE(lock);
+      lock.release();
       SET_HANDLER(&CacheVC::openReadFromWriterFailure);
       return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(ret));
     } else if (ret == EVENT_RETURN) {
-      MUTEX_RELEASE(lock);
+      lock.release();
       SET_HANDLER(&CacheVC::openReadStartHead);
       return openReadStartHead(event, e);
     } else if (ret == EVENT_RESTART) {
@@ -393,6 +388,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
       if (writer_lock_retry < read_while_writer_max_retries(policy)) {
         VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy));
       } else {
+        lock.release();
         return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-err));
       }
     } else {
@@ -400,7 +396,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
     }
   } else {
     if (writer_done()) {
-      MUTEX_RELEASE(lock);
+      lock.release();
       DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer %p has left, continuing as normal read", this, first_key.slice32(1),
            write_vc);
       od       = nullptr;
@@ -409,8 +405,10 @@ CacheVC::openReadFromWriter(int event, Event *e)
       return openReadStartHead(event, e);
     }
   }
-  OpenDirEntry *cod = od;
-  od                = nullptr;
+  [[maybe_unused]] int const n_writers    = od->num_writers;
+  CacheKey const             resident_key = od->single_doc_key;
+  bool const                 has_resident = od->move_resident_alt;
+  od                                      = nullptr;
   // The writer changes its state under its own mutex only.
   CACHE_TRY_LOCK(writer_lock, write_vc->mutex, mutex->thread_holding);
   if (!writer_lock.is_locked()) {
@@ -420,7 +418,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
   // someone is currently writing the document
   if (write_vc->closed < 0) {
     MUTEX_RELEASE(writer_lock);
-    MUTEX_RELEASE(lock);
+    lock.release();
     write_vc = nullptr;
     // writer aborted, continue as if there is no writer
     SET_HANDLER(&CacheVC::openReadStartHead);
@@ -432,14 +430,14 @@ CacheVC::openReadFromWriter(int event, Event *e)
     if (!is_read_while_writer_enabled(policy) || !has_alternates(frag_type) ||
         writer_lock_retry >= read_while_writer_max_retries(policy)) {
       MUTEX_RELEASE(writer_lock);
-      MUTEX_RELEASE(lock);
+      lock.release();
       return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-err));
     }
     DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer: closed:%d, fragment:%d, retry: %d", this, first_key.slice32(1),
          write_vc->closed, write_vc->fragment, writer_lock_retry);
     VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy));
   }
-  MUTEX_RELEASE(lock);
+  lock.release();
 
   if (!write_vc->io.ok()) {
     return openReadFromWriterFailure(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<Event *>(-err));
@@ -455,7 +453,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
     key                 = alternate.object_key();
     write_vc->f.readers = 1;
     ATS_PROBE6(cache_rww_reader_attach, stripe->fd, first_key.slice64(0), reinterpret_cast<intptr_t>(this),
-               reinterpret_cast<intptr_t>(write_vc), cod->num_writers, write_vc->total_len);
+               reinterpret_cast<intptr_t>(write_vc), n_writers, write_vc->total_len);
     if (!(write_vc->f.update && write_vc->total_len == 0)) {
       key = write_vc->earliest_key;
       // The writer's own alternate keeps the key of the body it replaces until the writer closes. The user of this reader can
@@ -472,8 +470,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
       DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer header update", this, first_key.slice32(1));
       // Update case (b) : grab doc_len from the writer's alternate
       doc_len = alternate.object_size();
-      if (write_vc->update_key == cod->single_doc_key && (cod->move_resident_alt || write_vc->f.rewrite_resident_alt) &&
-          write_vc->first_buf.get()) {
+      if (write_vc->update_key == resident_key && (has_resident || write_vc->f.rewrite_resident_alt) && write_vc->first_buf.get()) {
         // the resident alternate is being updated and its a
         // header only update. The first_buf of the writer has the
         // document body.
@@ -683,11 +680,7 @@ CacheVC::openReadNext(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   cancel_trigger();
   // Look for the writer first. Otherwise it could write this fragment, and leave, after that was looked for.
   if (write_vc && !f.writer_left) {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      SET_HANDLER(&CacheVC::openReadNext);
-      VC_SCHED_LOCK_RETRY();
-    }
+    OpenDir::Lock lock{stripe->open_dir, first_key};
     f.writer_left = writer_done();
   }
   SET_HANDLER(&CacheVC::openReadReadDone);
@@ -852,7 +845,6 @@ Lread: {
 int
 CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
-  int call_result = 0;
   cancel_trigger();
   if (_action.cancelled) {
     stripe->fragments->cancel(fragment_read);
@@ -875,14 +867,12 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
     goto Lsuccess;
   }
   if (fragment_read.status == FragmentStatus::ABSENT) {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      VC_SCHED_LOCK_RETRY();
-    }
     // read has detected that alternate does not exist in the cache.
     // rewrite the vector.
     if (!f.read_from_writer_called && has_alternates(frag_type)) {
+      OpenDir::Lock lock{stripe->open_dir, first_key};
       // don't want any writers while we are evacuating the vector
+      // If there is another writer then do not modify the vector.
       if (!stripe->open_write(this, false, 1)) {
         Doc       *doc1      = reinterpret_cast<Doc *>(first_buf->data());
         bool const is_loaded = this->load_alternates(write_vector, doc1) == doc1->hlen;
@@ -893,10 +883,9 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
         }
         // if the vector had one alternate, delete it's directory entry
         if (!is_loaded || !write_vector->count()) {
-          // sometimes the delete fails when there is a race and another read
-          // finds that the directory entry has been overwritten
-          // (cannot assert on the return value)
+          lock.release();
           stripe->fragments->remove(first_key, first_ref);
+          stripe->close_write(this);
         } else {
           buf                  = nullptr;
           fragment_read.status = FragmentStatus::NONE;
@@ -905,10 +894,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
           f.evac_vector        = 1;
           f.use_first_key      = 1;
           key                  = first_key;
-          // always use od->first_ref to replace a head.
-          // If an evacuation happens while a vector is being updated
-          // the evacuator changes the od->first_ref to the copy
-          // that it published
+          // If this is moved while the vector is written then the engine tells the open directory, which changes it here.
           od->first_ref   = first_ref;
           od->writing_vec = true;
 
@@ -928,25 +914,18 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
             od->single_doc_key    = doc1->key;
             od->single_doc_ref    = first_ref;
           }
+          this->prepare_write();
+          lock.release();
           SET_HANDLER(&CacheVC::openReadVecWrite);
-          if ((call_result = do_write_call()) == EVENT_RETURN) {
-            goto Lcallreturn;
-          }
-          return call_result;
+          return this->write_prepared();
         }
       }
-    }
-    // open write failure - another writer, so don't modify the vector
-    if (od) {
-      stripe->close_write(this);
     }
   }
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
   return free_CacheVC(this);
-Lcallreturn:
-  return handleEvent(AIO_EVENT_DONE, nullptr); // hopefully a tail call
 Lsuccess:
   if (write_vc) {
     ts::Metrics::Counter::increment(cache_rsb.read_busy_success);
@@ -957,52 +936,40 @@ Lsuccess:
 }
 
 // create the directory entry after the vector has been evacuated
-// the volume lock has been taken when this function is called
 int
 CacheVC::openReadVecWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
   cancel_trigger();
   set_io_not_in_progress();
   ink_assert(od);
-  od->writing_vec = false;
   if (_action.cancelled) {
     return openWriteCloseDir(EVENT_IMMEDIATE, nullptr);
   }
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
+  if (io.ok()) {
+    // If the head has been replaced or removed, then what is there now is read.
+    if (this->publish_head(true) == PublishStatus::BUSY) {
       VC_SCHED_LOCK_RETRY();
     }
-    if (io.ok()) {
-      ink_assert(f.evac_vector);
-      ink_assert(has_alternates(frag_type));
-      ink_assert(!buf);
-      f.evac_vector   = false;
-      f.update        = 0;
-      alternate_index = CACHE_ALT_INDEX_DEFAULT;
-      f.use_first_key = 0;
-      vio.op          = VIO::READ;
-      stripe->fragments->replace(first_key, fragment_write.ref, od->first_ref);
-      if (od->move_resident_alt) {
-        stripe->fragments->publish(od->single_doc_key, od->single_doc_ref);
-      }
-      stripe->close_write(this);
-      vector.clear();
-      // Start over rather than select from the vector in memory: selecting can block, which it must not under the stripe
-      // lock, and this case is rare.
-      goto Lrestart;
-    } else {
-      stripe->close_write(this);
-    }
+    ink_assert(f.evac_vector);
+    ink_assert(has_alternates(frag_type));
+    ink_assert(!buf);
+    f.evac_vector   = false;
+    f.update        = 0;
+    alternate_index = CACHE_ALT_INDEX_DEFAULT;
+    f.use_first_key = 0;
+    vio.op          = VIO::READ;
+    stripe->close_write(this);
+    vector.clear();
+    // Start over rather than select from the vector in memory, as this case is rare.
+    SET_HANDLER(&CacheVC::openReadStartHead);
+    return openReadStartHead(EVENT_IMMEDIATE, nullptr);
   }
+  stripe->close_write(this);
 
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_ALT_MISS));
   return free_CacheVC(this);
-Lrestart:
-  SET_HANDLER(&CacheVC::openReadStartHead);
-  return openReadStartHead(EVENT_IMMEDIATE, nullptr);
 }
 
 /** Read the head of the object and choose an alternate.
@@ -1022,13 +989,9 @@ CacheVC::openReadStartHead(int event, Event *e)
   }
   uint64_t const writers = stripe->open_dir.writers_of(key);
   if (fragment_read.status == FragmentStatus::NONE && !f.read_from_writer_called && OpenDir::is_any(writers)) {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      f.tell_of_writer = 0;
-      VC_SCHED_LOCK_RETRY();
-    }
+    OpenDir::Lock lock{stripe->open_dir, key};
     if (stripe->open_read(&key)) {
-      MUTEX_RELEASE(lock);
+      lock.release();
       if (f.lookup) {
         // A lookup fails while the document is being written.
         err = ECACHE_DOC_BUSY;

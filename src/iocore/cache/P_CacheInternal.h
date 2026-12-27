@@ -79,6 +79,7 @@ public:
 #endif
         s->mutex.get(), t)
   {
+    ink_assert(!OpenDir::Lock::is_held);
   }
 };
 

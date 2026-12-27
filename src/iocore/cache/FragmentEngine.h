@@ -28,6 +28,7 @@
 #include "iocore/eventsystem/IOBuffer.h"
 
 #include <cstdint>
+#include <initializer_list>
 
 struct CacheAlternateVector;
 class Continuation;
@@ -162,6 +163,20 @@ struct FragmentScan {
 constexpr int FRAGMENT_EVENT_READ   = AIO_EVENT_DONE;
 constexpr int FRAGMENT_EVENT_STORED = AIO_EVENT_DONE;
 
+/// A change to what is found by a key.
+struct FragmentChange {
+  CacheKey    key;
+  FragmentRef ref{};             ///< What is found from now on. If this is empty then nothing is.
+  FragmentRef old{};             ///< What that replaces, if anything.
+  bool        needs_old = false; ///< Whether to refuse if @c old is not there any more. Otherwise @c ref is added then.
+};
+
+enum class PublishStatus {
+  DONE,
+  BUSY,    ///< Nothing was changed. The caller has to ask again later.
+  REFUSED, ///< Nothing was changed, as the old fragment of the first change is gone.
+};
+
 /** Is told when an engine moves the head of an object to keep it from being lost.
 
     A writer replaces the head that it read, so it has to know what that has become. Heads are all that is told, because nothing
@@ -172,8 +187,14 @@ class FragmentMoveListener
 public:
   virtual ~FragmentMoveListener() = default;
 
-  /// What was @a from is now @a to, and is found there by @a key. The caller has the lock of the open directory.
+  /// What was @a from is now @a to, and is found there by @a key.
   virtual void head_moved(CacheKey const &key, FragmentRef from, FragmentRef to) = 0;
+
+  /** What @a ref, which is or was a head of @a key, is after the moves that this was told of.
+
+      An engine asks this when it makes a change, as the writer can have named the old head before that was moved.
+   */
+  virtual FragmentRef current(CacheKey const &key, FragmentRef ref) const = 0;
 };
 
 /** Stores fragments, each by a key.
@@ -182,9 +203,10 @@ public:
     published. So the head of an object changes in one step, and one fragment can be published for two keys.
 
     It knows nothing of the writers of an object or of what the alternates are for. So a reader that can also read from a writer
-    looks for that first and only then here. A writer has to store what it wrote before it leaves, so one or the other finds it.
+    looks for that first and only then here. A writer has to publish what it wrote before it leaves, so one or the other finds it.
 
-    Reads need no lock other than that of the reader. Those that change what is stored for a key say what they need.
+    Callers need no lock other than their own, and must not have that of the open directory. An engine calls its listener with
+    whatever it has locked, and the listener takes the lock of the open directory for that.
  */
 class FragmentEngine
 {
@@ -215,31 +237,23 @@ public:
    */
   virtual bool store(FragmentWrite &write) = 0;
 
-  /** Have @a ref found by @a key, instead of @a old if that is still there.
+  /** Change what is found by some keys of an object, all in one step.
 
-      The caller has the lock of the open directory. This is done at once, so that the writer can leave after it.
+      This is done at once or not at all, so that the writer can leave after it.
+
+      @param[in] object_key What the head of the object is found by.
+      @param[in] changes Only the first can have @c needs_old.
    */
-  virtual void publish(CacheKey const &key, FragmentRef ref, FragmentRef old = {}) = 0;
+  virtual PublishStatus publish(CacheKey const &object_key, std::initializer_list<FragmentChange> changes) = 0;
 
-  /** The same, but only if @a old is still there.
-
-      @return Whether it was.
-   */
-  virtual bool replace(CacheKey const &key, FragmentRef ref, FragmentRef old) = 0;
-
-  /// Whether so much waits to be stored that no more should be started. The caller has the lock of the open directory.
+  /// Whether so much waits to be stored that no more should be started. It can be out of date, and any lock can be held.
   virtual bool is_behind() const = 0;
 
   /** Remove a fragment, if @a ref is still what is stored for @a key.
 
-      This can be done later, but not if the caller has the lock of the open directory.
-
-      @return @c false if it is known not to be there any more.
+      This can be done later, so use publish() if it has to be done before something else is.
    */
-  virtual bool remove(CacheKey const &key, FragmentRef ref) = 0;
-
-  /// Whether @a ref is what is found by @a key. The caller has the lock of the open directory.
-  virtual bool is_current(CacheKey const &key, FragmentRef ref) = 0;
+  virtual void remove(CacheKey const &key, FragmentRef ref) = 0;
 
   /// Whether anything could be found by @a key, as far as that takes no time to tell. If not then nothing is.
   virtual bool may_have(CacheKey const &key) = 0;

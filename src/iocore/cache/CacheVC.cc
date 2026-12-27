@@ -276,47 +276,52 @@ int
 CacheVC::removeEvent(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
   cancel_trigger();
+  if (_action.cancelled) {
+    if (od) {
+      stripe->close_write(this);
+    }
+    goto Lfree;
+  }
   {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      VC_SCHED_LOCK_RETRY();
-    }
-    if (_action.cancelled) {
-      if (od) {
-        stripe->close_write(this);
-        od = nullptr;
-      }
-      goto Lfree;
-    }
+    OpenDir::Lock lock{stripe->open_dir, first_key};
     if (!f.remove_aborted_writers) {
       if (stripe->open_write(this, true, 1)) {
         // writer  exists
-        od = stripe->open_read(&key);
-        ink_release_assert(od);
-        od->dont_update_directory = true;
-        od                        = nullptr;
+        OpenDirEntry *writers_od = stripe->open_read(&key);
+        ink_release_assert(writers_od);
+        writers_od->dont_update_directory = true;
       } else {
         od->dont_update_directory = true;
       }
       f.remove_aborted_writers = 1;
     }
-    if (!this->read_fragment(key, FragmentKind::HEAD)) {
-      return EVENT_CONT;
+    // One that is publishing the head did not see that it should not, so wait for it and remove that head.
+    if (OpenDirEntry const *writers_od = stripe->open_read(&key); writers_od && writers_od->is_publishing) {
+      VC_SCHED_LOCK_RETRY();
     }
-    if (fragment_read.status == FragmentStatus::FOUND && stripe->fragments->remove(key, fragment_read.ref)) {
+  }
+  if (!this->read_fragment(key, FragmentKind::HEAD)) {
+    return EVENT_CONT;
+  }
+  if (fragment_read.status == FragmentStatus::FOUND) {
+    PublishStatus const status = stripe->fragments->publish(key, {
+                                                                   {key, {}, fragment_read.ref, true}
+    });
+    if (status == PublishStatus::BUSY) {
+      VC_SCHED_LOCK_RETRY();
+    }
+    if (status == PublishStatus::DONE) {
       if (od) {
         stripe->close_write(this);
       }
-      od = nullptr;
       goto Lremoved;
     }
-    ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
-    if (od) {
-      stripe->close_write(this);
-    }
   }
-  ink_assert(!stripe || this_ethread() != stripe->mutex->thread_holding);
+  ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
+  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
+  if (od) {
+    stripe->close_write(this);
+  }
   _action.call_back(CACHE_EVENT_REMOVE_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
   goto Lfree;
 Lremoved:
@@ -534,15 +539,8 @@ CacheVC::scanOpenWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       return this->scan_next();
     }
   }
-  bool is_current = false;
-  int  ret        = 0;
   {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      Dbg(dbg_ctl_cache_scan, "stripe->mutex %p:scanOpenWrite", this);
-      VC_SCHED_LOCK_RETRY();
-    }
-
+    OpenDir::Lock lock{stripe->open_dir, first_key};
     Dbg(dbg_ctl_cache_scan, "trying for writer lock");
     if (stripe->open_write(this, false, 1)) {
       writer_lock_retry++;
@@ -552,39 +550,24 @@ CacheVC::scanOpenWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     ink_assert(this->od);
     Dbg(dbg_ctl_cache_scan, "got writer lock");
 
-    // From here on nobody else can replace the head.
-    is_current = stripe->fragments->is_current(first_key, scan->ref);
-    if (is_current) {
-      for (int i = 0; i < vector.count(); i++) {
-        write_vector->insert(vector.get(i));
-      }
-      vector.clear(false);
-      od->writing_vec = true;
-      od->first_ref   = scan->ref;
-      // The body that is in the head stays where it is, and is found by its own key from now on.
-      if (Doc const *doc = reinterpret_cast<Doc const *>(buf->data()); doc->total_len) {
-        od->single_doc_ref    = scan->ref;
-        od->single_doc_key    = doc->key;
-        od->move_resident_alt = true;
-      }
-      header_len = write_vector->marshal_length();
-      SET_HANDLER(&CacheVC::scanUpdateDone);
-      ret = do_write_call();
-    } else {
-      stripe->close_write(this);
+    // The head can have been replaced since the scan came to it. That is found out when this is published.
+    for (int i = 0; i < vector.count(); i++) {
+      write_vector->insert(vector.get(i));
     }
-  }
-  if (!is_current) {
-    vector.clear();
-    if (!_action.call_back(CACHE_EVENT_SCAN_OPERATION_FAILED, nullptr)) {
-      return this->end_scan();
+    vector.clear(false);
+    od->writing_vec = true;
+    od->first_ref   = scan->ref;
+    // The body that is in the head stays where it is, and is found by its own key from now on.
+    if (Doc const *doc = reinterpret_cast<Doc const *>(buf->data()); doc->total_len) {
+      od->single_doc_ref    = scan->ref;
+      od->single_doc_key    = doc->key;
+      od->move_resident_alt = true;
     }
-    return this->scan_next();
+    header_len = write_vector->marshal_length();
+    this->prepare_write();
   }
-  if (ret == EVENT_RETURN) {
-    return handleEvent(AIO_EVENT_DONE, nullptr);
-  }
-  return ret;
+  SET_HANDLER(&CacheVC::scanUpdateDone);
+  return this->write_prepared();
 }
 
 int
@@ -593,24 +576,18 @@ CacheVC::scanUpdateDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   Dbg(dbg_ctl_cache_scan_truss, "inside %p:scanUpdateDone", this);
   cancel_trigger();
   set_io_not_in_progress();
-  // get volume lock
-  STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-  if (lock.is_locked()) {
-    if (fragment_write.status == StoreStatus::STORED) {
-      // publish the previous fragment by its own key
-      stripe->fragments->publish(first_key, fragment_write.ref, od->first_ref);
-      if (od->move_resident_alt) {
-        stripe->fragments->publish(od->single_doc_key, od->single_doc_ref);
-      }
+  PublishStatus status = PublishStatus::REFUSED;
+  if (fragment_write.status == StoreStatus::STORED) {
+    status = this->publish_head(true);
+    if (status == PublishStatus::BUSY) {
+      VC_SCHED_LOCK_RETRY();
     }
-    ink_assert(stripe->open_read(&first_key));
-    ink_assert(this->od);
-    stripe->close_write(this);
-    return this->scan_next();
-  } else {
-    mutex->thread_holding->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
-    return EVENT_CONT;
   }
+  stripe->close_write(this);
+  if (status == PublishStatus::REFUSED && !_action.call_back(CACHE_EVENT_SCAN_OPERATION_FAILED, nullptr)) {
+    return this->end_scan();
+  }
+  return this->scan_next();
 }
 
 void

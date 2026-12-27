@@ -22,6 +22,7 @@
  */
 
 #include "main.h"
+#include "stripe_lock_holder.h"
 #include "test_objects.h"
 #include "../FragmentEngine.h"
 #include "../P_CacheDoc.h"
@@ -116,28 +117,45 @@ public:
     return false;
   }
 
-  void
-  publish(CacheKey const &key, FragmentRef ref, FragmentRef old) override
+  PublishStatus
+  publish(CacheKey const & /* object_key ATS_UNUSED */, std::initializer_list<FragmentChange> changes) override
   {
-    CHECK(_stored.contains(ref.words[0]));
-    if (old) {
-      CHECK(published(key) == old);
-    } else {
-      CHECK(!published(key));
+    CHECK(!OpenDir::Lock::is_held);
+    if (answers == Answers::LATER && (_is_busy = !_is_busy)) {
+      ++n_busy;
+      return PublishStatus::BUSY;
     }
-    _published[_id(key)] = ref;
-    publishes.push_back(key);
+    if (on_publish) {
+      std::exchange(on_publish, nullptr)();
+    }
+    if (auto const &first = *changes.begin(); first.needs_old && published(first.key) != first.old) {
+      ++n_refused;
+      return PublishStatus::REFUSED;
+    }
+    for (FragmentChange const &change : changes) {
+      if (change.old) {
+        CHECK(published(change.key) == change.old);
+      } else {
+        CHECK(!published(change.key));
+      }
+      if (!change.ref) {
+        ++removed;
+        _published.erase(_id(change.key));
+        continue;
+      }
+      CHECK(_stored.contains(change.ref.words[0]));
+      _published[_id(change.key)]  = change.ref;
+      replaced                    += change.needs_old;
+      publishes.push_back(change.key);
+    }
+    return PublishStatus::DONE;
   }
 
-  bool
-  replace(CacheKey const &key, FragmentRef ref, FragmentRef old) override
+  /// Put back what lose() took.
+  void
+  restore(CacheKey const &key, FragmentRef ref)
   {
-    if (published(key) != old) {
-      return false;
-    }
     _published[_id(key)] = ref;
-    ++replaced;
-    return true;
   }
 
   bool
@@ -146,23 +164,15 @@ public:
     return false;
   }
 
-  bool
+  void
   remove(CacheKey const &key, FragmentRef ref) override
   {
-    if (published(key) != ref) {
-      return false;
+    if (published(key) == ref) {
+      ++removed;
+      if (!is_keeping_all) {
+        _published.erase(_id(key));
+      }
     }
-    ++removed;
-    if (!is_keeping_all) {
-      _published.erase(_id(key));
-    }
-    return true;
-  }
-
-  bool
-  is_current(CacheKey const &key, FragmentRef ref) override
-  {
-    return published(key) == ref;
   }
 
   bool
@@ -240,6 +250,7 @@ public:
   bool                  is_expiring = false;
   CacheKey              missing;                ///< Is not found, though it is there.
   std::function<void()> on_read;                ///< Is called once, before the next read is answered.
+  std::function<void()> on_publish;             ///< Called once, before what comes next is published.
   std::vector<CacheKey> publishes;              ///< The keys that something was published by, in order.
   int                   failing_store  = 0;     ///< Which store fails, counted from 1.
   bool                  is_keeping_all = false; ///< Whether what is removed is still found.
@@ -249,6 +260,8 @@ public:
   int                   kept           = 0;
   int                   removed        = 0;
   int                   cancelled      = 0;
+  int                   n_busy         = 0; ///< How often publish() had to be asked again.
+  int                   n_refused      = 0;
 
 private:
   using Id = std::pair<uint64_t, uint64_t>;
@@ -382,6 +395,7 @@ private:
     _stored[write.ref.words[0]] = buf;
   }
 
+  bool                                  _is_busy = false; ///< Whether it said so last.
   std::map<uint64_t, Ptr<IOBufferData>> _stored;
   std::map<Id, FragmentRef>             _published;
 };
@@ -466,6 +480,14 @@ public:
     for (int i = 0; i < gnstripes; ++i) {
       gstripes[i]->fragments = &_engine;
     }
+    // Only the engine of the stripes needs their locks.
+    _then([this] {
+      for (int i = 0; i < gnstripes; ++i) {
+        _busy.push_back(std::make_unique<StripeLockHolder>(gstripes[i]->mutex.get()));
+        REQUIRE(_busy.back()->held());
+      }
+      return true;
+    });
     for (Object *object : {&_small, &_large}) {
       _write(*object);
       _then([=, this] {
@@ -495,11 +517,14 @@ public:
       _add_scan_of_replaced(answers);
       _add_alternates(answers);
       _add_remove(answers);
+      _add_remove_while_publishing(answers);
       _add_failing_store(answers, 1);
       _add_failing_store(answers, 2);
       _add_read_while_writer(answers);
     }
-    _then([] {
+    _then([this] {
+      CHECK(_engine.n_busy > 0);
+      _busy.clear();
       // Nothing went to the stripes.
       for (int i = 0; i < gnstripes; ++i) {
         SCOPED_MUTEX_LOCK(lock, gstripes[i]->mutex, this_ethread());
@@ -655,6 +680,29 @@ private:
     }
   }
 
+  /// A remove that comes when a writer is already publishing its head removes that head.
+  void
+  _add_remove_while_publishing(Answers answers)
+  {
+    _then([=, this] {
+      _reset(answers);
+      _remover           = std::make_unique<Remover>(this->mutex.get());
+      _engine.on_publish = [this] { cacheProcessor.remove(_remover.get(), &_small.key); };
+      _engine.lose(_small.key.hash);
+      return true;
+    });
+    _write(_small);
+    _then([this] { return _remover->last_event != 0; });
+    _then([this] {
+      CHECK(_remover->last_event == CACHE_EVENT_REMOVE);
+      CHECK(!_engine.published(_small.key.hash));
+      CHECK(!_small.stripe()->open_dir.may_be_open(_small.key.hash));
+      return true;
+    });
+    // What comes after this uses it.
+    _write(_small);
+  }
+
   /// A write that fails is not found, and neither is the start of its body.
   void
   _add_failing_store(Answers answers, int which)
@@ -737,7 +785,7 @@ private:
         // Each stripe has the same engine here.
         CHECK(_scanner->n_offered == (is_lost ? 1 : 2) * gnstripes);
         if (is_lost) {
-          _engine.publish(_large.fragments[EARLIEST], _lost, {});
+          _engine.restore(_large.fragments[EARLIEST], _lost);
         }
         return true;
       });
@@ -768,9 +816,10 @@ private:
     _then([this] {
       CHECK(_scanner->last_event == CACHE_EVENT_SCAN_DONE);
       CHECK(_scanner->n_failed == 1);
+      CHECK(_engine.n_refused == 1);
       CHECK(_engine.publishes.empty());
       CHECK(!_engine.published(_scanned));
-      _engine.publish(_scanned, _lost, {});
+      _engine.restore(_scanned, _lost);
       return true;
     });
   }
@@ -781,7 +830,7 @@ private:
     _engine.answers     = answers;
     _engine.is_expiring = false;
     _engine.missing     = CacheKey{};
-    _engine.kept = _engine.removed = _engine.cancelled = _engine.replaced = _engine.writer_reads = 0;
+    _engine.kept = _engine.removed = _engine.cancelled = _engine.replaced = _engine.writer_reads = _engine.n_refused = 0;
   }
 
   void
@@ -892,21 +941,22 @@ private:
     });
   }
 
-  MemoryEngine                 _engine;
-  Object                       _small{"http://engine.example.com/small", SMALL};
-  Object                       _large{"http://engine.example.com/large", LARGE};
-  Object                       _html{"http://engine.example.com/two", SMALL};
-  Object                       _image{"http://engine.example.com/two", LARGE, "image/jpeg"};
-  FragmentRef                  _html_ref; ///< The head when only @c _html was written.
-  CacheKey                     _image_key;
-  size_t                       _n_published = 0;
-  std::unique_ptr<Reader>      _reader;
-  std::unique_ptr<Remover>     _remover;
-  std::unique_ptr<ScanCounter> _scanner;
-  FragmentRef                  _lost; ///< What a test took out, to be put back.
-  CacheKey                     _scanned;
-  std::unique_ptr<Writer>      _writer;
-  int64_t                      _active = 0; ///< How many reads there were.
+  std::vector<std::unique_ptr<StripeLockHolder>> _busy;
+  MemoryEngine                                   _engine;
+  Object                                         _small{"http://engine.example.com/small", SMALL};
+  Object                                         _large{"http://engine.example.com/large", LARGE};
+  Object                                         _html{"http://engine.example.com/two", SMALL};
+  Object                                         _image{"http://engine.example.com/two", LARGE, "image/jpeg"};
+  FragmentRef                                    _html_ref; ///< The head when only @c _html was written.
+  CacheKey                                       _image_key;
+  size_t                                         _n_published = 0;
+  std::unique_ptr<Reader>                        _reader;
+  std::unique_ptr<Remover>                       _remover;
+  std::unique_ptr<ScanCounter>                   _scanner;
+  FragmentRef                                    _lost; ///< What a test took out, to be put back.
+  CacheKey                                       _scanned;
+  std::unique_ptr<Writer>                        _writer;
+  int64_t                                        _active = 0; ///< How many reads there were.
 };
 } // namespace
 

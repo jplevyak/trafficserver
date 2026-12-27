@@ -817,20 +817,6 @@ StripeEngine::cancel(FragmentScan &scan)
 }
 
 bool
-StripeEngine::is_current(CacheKey const &key, FragmentRef ref)
-{
-  ink_assert(_stripe->mutex->thread_holding == this_ethread());
-  Dir        dir;
-  Dir const *last_collision = nullptr;
-  while (_stripe->directory.probe(&key, _stripe, &dir, &last_collision)) {
-    if (ref_to(dir) == ref) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool
 StripeEngine::may_have(CacheKey const &key)
 {
   Dir            dir;
@@ -944,24 +930,34 @@ StripeEngine::store(FragmentWrite &write)
   return true;
 }
 
-void
-StripeEngine::publish(CacheKey const &key, FragmentRef ref, FragmentRef old)
+PublishStatus
+StripeEngine::publish(CacheKey const &object_key, std::initializer_list<FragmentChange> changes)
 {
-  Dir const dir = entry_of(ref);
-  if (old) {
-    Dir const old_dir = entry_of(old);
-    _stripe->directory.overwrite(&key, _stripe, &dir, &old_dir, false);
-  } else if (_stripe->dir_valid(&dir)) {
-    _stripe->directory.insert(&key, _stripe, &dir);
+  STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+  if (!lock.is_locked()) {
+    return PublishStatus::BUSY;
   }
-}
-
-bool
-StripeEngine::replace(CacheKey const &key, FragmentRef ref, FragmentRef old)
-{
-  Dir const dir     = entry_of(ref);
-  Dir const old_dir = entry_of(old);
-  return _stripe->directory.overwrite(&key, _stripe, &dir, &old_dir) != 0;
+  ink_assert(_stripe->is_position_published());
+  // Nothing is moved while this has the lock.
+  auto const entry_now = [&](FragmentRef ref) { return entry_of(_listener && ref ? _listener->current(object_key, ref) : ref); };
+  Directory &directory = _stripe->directory;
+  for (FragmentChange const &change : changes) {
+    ink_assert(!change.needs_old || &change == changes.begin());
+    Dir const dir      = entry_now(change.ref);
+    Dir const old_dir  = entry_now(change.old);
+    bool      is_there = true;
+    if (!change.ref) {
+      is_there = directory.remove(&change.key, _stripe, &old_dir) != 0;
+    } else if (change.old) {
+      is_there = directory.overwrite(&change.key, _stripe, &dir, &old_dir, change.needs_old) != 0;
+    } else if (_stripe->dir_valid(&dir)) {
+      directory.insert(&change.key, _stripe, &dir);
+    }
+    if (change.needs_old && !is_there) {
+      return PublishStatus::REFUSED;
+    }
+  }
+  return PublishStatus::DONE;
 }
 
 bool
@@ -970,22 +966,14 @@ StripeEngine::is_behind() const
   return _stripe->get_bytes_pending_aggregation() > cache_config_agg_write_backlog;
 }
 
-bool
+void
 StripeEngine::remove(CacheKey const &key, FragmentRef ref)
 {
-  Dir const dir = entry_of(ref);
-  {
-    STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
-    if (lock.is_locked()) {
-      return _stripe->directory.remove(&key, _stripe, &dir) != 0;
-    }
-  }
-  this->_with_lock([this, key, dir] {
+  this->_with_lock([this, key, dir = entry_of(ref)] {
     if (!_stripe->directory.remove(&key, _stripe, &dir)) {
       Dbg(dbg_ctl_cache_read, "the entry for %X had already moved or gone", key.slice32(0));
     }
   });
-  return true;
 }
 
 void

@@ -30,6 +30,7 @@
 #include "tscore/ink_memory.h"
 #include "tscore/List.h"
 
+#include <atomic>
 #include <cstring>
 
 #define AGG_SIZE       (4 * 1024 * 1024) // 4MB
@@ -143,9 +144,9 @@ public:
 
 private:
   Queue<StripeWrite, Continuation::Link_link> _pending_writers;
-  char                                       *_buffer                    = nullptr;
-  int                                         _bytes_pending_aggregation = 0;
-  int                                         _buffer_pos                = 0;
+  char                                       *_buffer = nullptr;
+  std::atomic<int>                            _bytes_pending_aggregation{0}; ///< Changed with the stripe lock, read without.
+  int                                         _buffer_pos = 0;
 };
 
 inline Queue<StripeWrite, Continuation::Link_link> &
@@ -181,13 +182,13 @@ AggregateWriteBuffer::reset_buffer_pos()
 inline int
 AggregateWriteBuffer::get_bytes_pending_aggregation() const
 {
-  return this->_bytes_pending_aggregation;
+  return this->_bytes_pending_aggregation.load(std::memory_order_relaxed);
 }
 
 inline void
 AggregateWriteBuffer::add_bytes_pending_aggregation(int size)
 {
-  this->_bytes_pending_aggregation += size;
+  this->_bytes_pending_aggregation.fetch_add(size, std::memory_order_relaxed);
 }
 
 inline bool

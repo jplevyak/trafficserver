@@ -132,6 +132,7 @@ struct CacheVC : public CacheVConnection {
     return f.readers;
   }
 
+  /// Whether @c write_vc has left. The caller has the OpenDir::Lock of the object.
   bool writer_done();
   int  calluser(int event);
   int  callcont(int event);
@@ -147,18 +148,20 @@ struct CacheVC : public CacheVConnection {
   FragmentRef take_fragment();
   /// Set up fragment_write from the state of this.
   void prepare_write();
-  /** Store the fragment that the state of this describes.
-
-      @return @c EVENT_RETURN if that is done. If not then this will be called with @c FRAGMENT_EVENT_STORED.
-   */
-  int do_write_call();
-  /// The same, but if it is done at once then this is called for that too. So the caller must not hold the stripe lock.
+  /// Store what prepare_write() set up. This is then called with @c FRAGMENT_EVENT_STORED, which can be before this returns.
+  int write_prepared();
+  /// Both of these.
   int do_write();
   int handleWriteDone(int event, Event *e);
   /// Take what came of the write.
   void finish_write();
-  /// Publish a fragment of the body that was stored, and go on to the next. The caller has the stripe lock.
-  void add_body_fragment();
+  /// Publish a fragment of the body that was stored, and go on to the next. Returns @c false if that has to be tried again.
+  bool add_body_fragment();
+  /** Publish the head that was stored, and the body that was in the old head by its own key.
+
+      @param[in] needs_old Whether to refuse if the head that this read is not there any more.
+   */
+  PublishStatus publish_head(bool needs_old);
 
   int openReadClose(int event, Event *e);
   int openReadReadDone(int event, Event *e);
@@ -187,7 +190,7 @@ struct CacheVC : public CacheVConnection {
   int openWriteOverwrite(int event, Event *e);
   int openWriteMain(int event, Event *e);
   int openWriteStartDone(int event, Event *e);
-  int openWriteStartBegin(int event, Event *e);
+  int openWriteRemoveHead(int event, Event *e);
 
   int updateVector(int event, Event *e);
 

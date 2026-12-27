@@ -95,20 +95,18 @@ public:
   /// @a listener can be @c nullptr.
   StripeEngine(StripeSM *stripe, FragmentMoveListener *listener) : _stripe(stripe), _listener(listener) {}
 
-  bool try_read(FragmentRead &read) override;
-  bool read(FragmentRead &read) override;
-  void cancel(FragmentRead &read) override;
-  bool store(FragmentWrite &write) override;
-  void publish(CacheKey const &key, FragmentRef ref, FragmentRef old = {}) override;
-  bool replace(CacheKey const &key, FragmentRef ref, FragmentRef old) override;
-  bool is_behind() const override;
-  bool remove(CacheKey const &key, FragmentRef ref) override;
-  bool is_current(CacheKey const &key, FragmentRef ref) override;
-  bool may_have(CacheKey const &key) override;
-  bool next(FragmentScan &scan) override;
-  void cancel(FragmentScan &scan) override;
-  void keep(FragmentRef ref) override;
-  void release(FragmentRef ref) override;
+  bool          try_read(FragmentRead &read) override;
+  bool          read(FragmentRead &read) override;
+  void          cancel(FragmentRead &read) override;
+  bool          store(FragmentWrite &write) override;
+  PublishStatus publish(CacheKey const &object_key, std::initializer_list<FragmentChange> changes) override;
+  bool          is_behind() const override;
+  void          remove(CacheKey const &key, FragmentRef ref) override;
+  bool          may_have(CacheKey const &key) override;
+  bool          next(FragmentScan &scan) override;
+  void          cancel(FragmentScan &scan) override;
+  void          keep(FragmentRef ref) override;
+  void          release(FragmentRef ref) override;
 
   /// Continue a search from any point, otherwise as read().
   bool resume(FragmentRead &read, Search &&search);

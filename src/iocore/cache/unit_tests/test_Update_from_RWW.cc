@@ -120,8 +120,8 @@ public:
   next_step(int /* event ATS_UNUSED */, void * /* e ATS_UNUSED */)
   {
     {
-      MUTEX_TRY_LOCK(lock, _stripe->mutex, this_ethread());
-      if (!lock.is_locked() || _stripe->open_read(&_first_key) != nullptr) {
+      OpenDir::Lock lock{_stripe->open_dir, _first_key};
+      if (_stripe->open_read(&_first_key) != nullptr) {
         this_ethread()->schedule_in(this, HRTIME_MSECONDS(5));
         return 0;
       }

@@ -22,6 +22,7 @@
  */
 
 #include "main.h"
+#include "stripe_lock_holder.h"
 
 #include "../P_CacheDir.h"
 #include "../P_CacheDoc.h"
@@ -175,69 +176,6 @@ struct Reader : public Continuation {
   /// If set, run after the event, result, gauges, lock state and probe are recorded, and before a hit's flags are read
   /// and its VC is closed. Not called for OPEN_READ_RWW.
   std::function<void()> on_call;
-};
-
-/** Holds a stripe mutex from another thread, under an EThread of its own, until release(). */
-class StripeLockHolder
-{
-public:
-  explicit StripeLockHolder(ProxyMutex *m) : _m(m)
-  {
-    _thread = std::thread([this] {
-      EThread *self = new EThread();
-      self->set_specific();
-      bool locked = false;
-      for (int i = 0; i < 1000 && !locked; ++i) {
-        locked = MUTEX_TAKE_TRY_LOCK(_m, self);
-        if (!locked) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-      }
-      {
-        std::unique_lock<std::mutex> lk(_lock);
-        _held  = locked;
-        _ready = true;
-        _cv.notify_all();
-        _cv.wait(lk, [this] { return _release; });
-      }
-      if (locked) {
-        Mutex_unlock(_m, self);
-      }
-      delete self;
-    });
-    std::unique_lock<std::mutex> lk(_lock);
-    _cv.wait(lk, [this] { return _ready; });
-  }
-
-  ~StripeLockHolder() { release(); }
-
-  bool
-  held() const
-  {
-    return _held;
-  }
-
-  void
-  release()
-  {
-    if (_thread.joinable()) {
-      {
-        std::lock_guard<std::mutex> lk(_lock);
-        _release = true;
-      }
-      _cv.notify_all();
-      _thread.join();
-    }
-  }
-
-private:
-  ProxyMutex             *_m;
-  std::thread             _thread;
-  std::mutex              _lock;
-  std::condition_variable _cv;
-  bool                    _ready   = false;
-  bool                    _held    = false;
-  bool                    _release = false;
 };
 
 /** Writes one object through the cache, the way CacheTestHandler does. */
@@ -1079,8 +1017,8 @@ OpenReadStartHeadTest::add_cases()
     // Wait for the writer to close and leave the open directory, so the read is a plain hit rather than a read while writing.
     wait_for(
       [=] {
-        StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
-        SCOPED_MUTEX_LOCK(lock, stripe->mutex, this_ethread());
+        StripeSM     *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
+        OpenDir::Lock lock{stripe->open_dir, key->hash};
         return stripe->open_read(&key->hash) == nullptr;
       },
       "the writer to leave the open directory");
@@ -1192,11 +1130,11 @@ OpenReadStartHeadTest::add_cases()
     });
   }
 
-  // 6g. The stripe is busy when a write opens, through each open_write. The first miss of the lock counts as contention.
+  // 6g. A write opens while the stripe is busy, through each open_write. It does not have to wait, as nothing is stored.
   for (bool http : {true, false}) {
     auto reader = std::make_shared<Reader *>();
     auto holder = std::make_shared<std::unique_ptr<StripeLockHolder>>();
-    begin(http ? "6g write, busy lock retry" : "6h write, busy lock retry, not HTTP");
+    begin(http ? "6g write, busy lock" : "6h write, busy lock, not HTTP");
     then([=, this] {
       HttpCacheKey key;
       rand_CacheKey(&key.hash);
@@ -1208,12 +1146,12 @@ OpenReadStartHeadTest::add_cases()
       Gauges const contention = read_contention(stripe);
       Action      *action     = http ? cacheProcessor.open_write(*reader, &key, CacheAlternateWrite::add()) :
                                        cacheProcessor.open_write(*reader, &key.hash, CACHE_FRAG_TYPE_NONE);
-      EXPECT(action != ACTION_RESULT_DONE);
-      EXPECT((*reader)->calls == 0);
-      EXPECT(read_contention(stripe) == plus(contention, 1));
+      EXPECT(action == ACTION_RESULT_DONE);
+      EXPECT((*reader)->calls == 1);
+      EXPECT(read_contention(stripe) == contention);
       (*holder)->release();
     });
-    wait_for([=] { return (*reader)->calls > 0; }, "the retried write to open");
+    wait_for([=] { return (*reader)->calls > 0; }, "the write to open");
     then([=, this] {
       EXPECT((*reader)->event == CACHE_EVENT_OPEN_WRITE);
       holder->reset();
@@ -1553,7 +1491,7 @@ OpenReadStartHeadTest::add_cases()
   }
 
   // 14. A document in the RAM cache is read without the stripe lock, so while another thread has that. The rest of what is
-  // needed to know that is as before: with a writer, or if the document isn't there after all, the read waits for the lock.
+  // needed to know that is as before: if the document isn't there after all, the read waits for the lock.
   enum class Ram { LRU, LRU_COPY, S3FIFO, S3FIFO_COPY, CLFUS, CLFUS_COPY, CLFUS_COMPRESSED };
   enum class Stored { GOOD, BAD_HEADERS, LATE }; ///< LATE is once the read already waits.
   struct RamHitCase {
@@ -1561,8 +1499,8 @@ OpenReadStartHeadTest::add_cases()
     Operation   operation;
     Ram         ram;
     Stored      stored;
-    bool        has_writer;
-    int         event; ///< What the client is told while the lock is held, or 0 if it has to wait.
+    bool        has_writer; ///< Whether it takes the open directory to tell that there is none.
+    int         event;      ///< What the client is told while the lock is held, or 0 if it has to wait.
   };
   constexpr bool HAS_WRITER = true, NO_WRITER = false;
   for (RamHitCase c : {
@@ -1580,7 +1518,8 @@ OpenReadStartHeadTest::add_cases()
          RamHitCase{"14h RAM hit, stripe busy, not HTTP", Operation::READ,      Ram::LRU,              Stored::GOOD,        NO_WRITER,
                     CACHE_EVENT_OPEN_READ                                                                                                                    },
          RamHitCase{"14i RAM hit, stripe busy, lookup",   Operation::LOOKUP,    Ram::LRU,              Stored::GOOD,        NO_WRITER,  CACHE_EVENT_LOOKUP   },
-         RamHitCase{"14j RAM hit, with a writer",         Operation::READ_HTTP, Ram::LRU,              Stored::GOOD,        HAS_WRITER, 0                    },
+         RamHitCase{"14j RAM hit, may have a writer",     Operation::READ_HTTP, Ram::LRU,              Stored::GOOD,        HAS_WRITER,
+                    CACHE_EVENT_OPEN_READ                                                                                                                    },
          RamHitCase{"14k RAM miss at first, LRU",         Operation::READ_HTTP, Ram::LRU,              Stored::LATE,        NO_WRITER,  0                    },
          RamHitCase{"14l RAM miss at first, S3-FIFO",     Operation::READ_HTTP, Ram::S3FIFO,           Stored::LATE,        NO_WRITER,  0                    },
          RamHitCase{"14m RAM miss at first, CLFUS",       Operation::READ_HTTP, Ram::CLFUS,            Stored::LATE,        NO_WRITER,  0                    },
