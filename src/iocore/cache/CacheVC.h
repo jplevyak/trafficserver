@@ -38,6 +38,7 @@
 #include "tscore/Ptr.h"
 
 #include <cstdint>
+#include <memory>
 
 class Stripe;
 
@@ -197,6 +198,9 @@ struct CacheVC : public CacheVConnection {
   int scanUpdateDone(int event, Event *e);
   int scanOpenWrite(int event, Event *e);
   int scanRemoveDone(int event, Event *e);
+  int scan_next();
+  /// Stop, and tell the user nothing. This consumes the VC.
+  int end_scan();
 
   int
   is_io_in_progress()
@@ -340,12 +344,7 @@ struct CacheVC : public CacheVConnection {
       unsigned int is_earliest_held        : 1; // earliest_ref is held
     } f;
   };
-  // BTF optimization used to skip reading stuff in cache partition that doesn't contain any
-  // dir entries.
-  char *scan_stripe_map = nullptr;
-  // BTF fix to handle objects that overlapped over two different reads,
-  // this is how much we need to back up the buffer to get the start of the overlapping object.
-  off_t scan_fix_buffer_offset = 0;
+  std::unique_ptr<FragmentScan> scan; ///< Of @c stripe, for a scan.
   // end region C
 };
 

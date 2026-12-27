@@ -287,8 +287,7 @@ free_CacheVC(CacheVC *cont)
   cont->writer_buf.clear();
   cont->alternate_index = CACHE_ALT_INDEX_DEFAULT;
 
-  ats_free(cont->scan_stripe_map);
-  cont->scan_stripe_map = nullptr;
+  cont->scan.reset();
 
   // Region C is reset by the constructor when this CacheVC is allocated again.
 #ifdef DEBUG

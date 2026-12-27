@@ -27,9 +27,11 @@
 #include "P_RamCache.h"
 #include "StripeSM.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 #define STORE_COLLISION 1
 
@@ -534,6 +536,311 @@ StripeEngine::cancel(FragmentRead &read)
     this->release(read.ref);
   }
   read.status = FragmentStatus::NONE;
+}
+
+/** A scan of a stripe, which reads what the directory has heads in from the start of the stripe to the end.
+
+    A document is looked up in the directory once it has been read, as that has many that have been replaced or removed.
+ */
+class StripeEngine::Walk final : public Continuation
+{
+public:
+  Walk(StripeSM *stripe, FragmentScan *scan)
+    : Continuation(scan->reader->mutex.get()),
+      _stripe(stripe),
+      _scan(scan),
+      _start(_stripe->vol_offset_to_offset(0)),
+      _end(_stripe->skip + _stripe->len),
+      _has_heads((_end - _start + CHUNK - 1) / CHUNK)
+  {
+    SET_HANDLER(&Walk::handle);
+  }
+
+  /** Go on until there is an answer.
+
+      @return @c false if this has to wait for that, and then calls the reader.
+   */
+  bool
+  advance()
+  {
+    while (true) {
+      switch (_next) {
+      case Next::MAP:
+        if (!this->_find_chunks()) {
+          return false;
+        }
+        _next = Next::READ;
+        break;
+      case Next::READ:
+        _offset = this->_skip_empty(_offset);
+        if (_offset >= _end) {
+          return this->_finish(FragmentStatus::ABSENT);
+        }
+        this->_read();
+        return false;
+      case Next::SEARCH: {
+        STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+        if (!lock.is_locked()) {
+          this->_retry();
+          return false;
+        }
+        if (this->_find_head()) {
+          _scan->status = FragmentStatus::FOUND;
+          return true;
+        }
+        _next = Next::READ;
+        break;
+      }
+      }
+    }
+  }
+
+  /// The reader is gone.
+  void
+  cancel()
+  {
+    _scan = nullptr;
+    if (!_is_reading) {
+      if (_trigger) {
+        _trigger->cancel_action();
+      }
+      delete this;
+    } // The disk still writes to the buffer.
+  }
+
+private:
+  enum class Next {
+    MAP,    ///< Find out where there are heads.
+    READ,   ///< Read from @c _offset.
+    SEARCH, ///< Go on in what was read.
+  };
+
+  static constexpr int64_t CHUNK = RECOVERY_SIZE; ///< How much is read at once.
+
+  int
+  handle(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+  {
+    _trigger = nullptr;
+    if (!_scan) {
+      delete this;
+      return EVENT_DONE;
+    }
+    Continuation *reader = _scan->reader;
+    if (std::exchange(_is_reading, false)) {
+      if (DISK_BAD(_stripe->disk)) {
+        _io.aio_result = -1;
+      }
+      if (!_io.ok()) {
+        Dbg(dbg_ctl_cache_disk_error, "Scan error on disk %s, %zu bytes at %" PRId64, _stripe->hash_text.get(),
+            _io.aiocb.aio_nbytes, static_cast<int64_t>(_io.aiocb.aio_offset));
+        this->_finish(FragmentStatus::FAILED);
+        return reader->handleEvent(FRAGMENT_EVENT_READ, nullptr);
+      }
+      _next = Next::SEARCH;
+    }
+    return this->advance() ? reader->handleEvent(FRAGMENT_EVENT_READ, nullptr) : EVENT_CONT;
+  }
+
+  /// Give the last answer. This deletes itself.
+  bool
+  _finish(FragmentStatus status)
+  {
+    _scan->pending = nullptr;
+    _scan->status  = status;
+    delete this;
+    return true;
+  }
+
+  void
+  _retry()
+  {
+    count_stripe_lock_contention(_stripe);
+    _trigger = this_ethread()->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
+  }
+
+  /** Note which chunks have heads that are on disk.
+
+      The directory of a large stripe takes long to go through, so the lock is only held for one segment at a time.
+
+      @return @c false if this has to wait for the lock.
+   */
+  bool
+  _find_chunks()
+  {
+    Directory &directory = _stripe->directory;
+    for (; _segment < directory.segments; ++_segment) {
+      STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+      if (!lock.is_locked()) {
+        this->_retry();
+        return false;
+      }
+      Dir const *segment = directory.get_segment(_segment);
+      for (int b = 0; b < directory.buckets; ++b) {
+        Dir const *e = dir_bucket(b, segment);
+        if (directory.bucket_loop_fix(e, _segment, _stripe)) {
+          break;
+        }
+        for (; e; e = next_dir(e, segment)) {
+          if (dir_offset(e) && dir_head(e) && _stripe->dir_valid(e) && _stripe->dir_agg_valid(e)) {
+            size_t const chunk = (_stripe->vol_offset(e) - _start) / CHUNK;
+            if (chunk < _has_heads.size()) {
+              _has_heads[chunk] = true;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /// Get the first offset from @a offset on where there can be a head.
+  off_t
+  _skip_empty(off_t offset) const
+  {
+    while (offset < _end && !_has_heads[(offset - _start) / CHUNK]) {
+      offset = _start + ((offset - _start) / CHUNK + 1) * CHUNK;
+    }
+    return offset;
+  }
+
+  void
+  _read()
+  {
+    if (!_buf) {
+      _buf = new_IOBufferData(BUFFER_SIZE_FOR_XMALLOC(CHUNK), MEMALIGNED);
+    }
+    EThread *thread      = this_ethread();
+    _size                = std::min<off_t>(CHUNK, _end - _offset);
+    _position            = 0;
+    _io.aiocb.aio_fildes = _stripe->fd;
+    _io.aiocb.aio_offset = _offset;
+    _io.aiocb.aio_nbytes = _size;
+    _io.aiocb.aio_buf    = _buf->data();
+    _io.action           = this;
+    _io.thread           = thread->tt == DEDICATED ? AIO_CALLBACK_THREAD_ANY : thread;
+    _is_reading          = true;
+
+    int const res = ink_aio_read(&_io);
+    ink_assert(res >= 0);
+  }
+
+  /** Go on to the next head in what was read, or set where to read from after that. The caller has the stripe lock.
+
+      @return Whether there is one.
+   */
+  bool
+  _find_head()
+  {
+    while (_position < _size) {
+      int64_t const left = _size - _position;
+      Doc          *doc  = reinterpret_cast<Doc *>(_buf->data() + _position);
+      if (left < static_cast<int64_t>(sizeof(Doc)) || doc->magic != DOC_MAGIC || doc->len < sizeof(Doc)) {
+        _position += CACHE_BLOCK_SIZE;
+        continue;
+      }
+      Dir dir;
+      if (has_alternates(doc->doc_type) && doc->hlen && this->_get_entry(*doc, dir)) {
+        int64_t const size = static_cast<int64_t>(sizeof(Doc)) + doc->hlen;
+        if (size > left && _position > 0) {
+          break; // The rest of it is read with what comes next.
+        }
+        if (size <= left && this->_copy(*doc, size)) {
+          _scan->key  = doc->first_key;
+          _scan->ref  = ref_to(dir);
+          _position  += _stripe->round_to_approx_size(doc->len);
+          return true;
+        }
+      }
+      _position += _stripe->round_to_approx_size(doc->len);
+    }
+    _offset += _position;
+    return false;
+  }
+
+  /// Get the entry that the directory has for the document at @c _position, if it is still that of its object.
+  bool
+  _get_entry(Doc const &doc, Dir &dir) const
+  {
+    Dir const *last_collision = nullptr;
+    while (_stripe->directory.probe(&doc.first_key, _stripe, &dir, &last_collision)) {
+      if (dir_head(&dir) && _stripe->dir_agg_valid(&dir) && _stripe->vol_offset(&dir) == _offset + _position) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Give the reader its own copy of what comes before the data, as the alternates are used in place.
+  bool
+  _copy(Doc const &doc, int64_t size)
+  {
+    _scan->buf = new_IOBufferData(iobuffer_size_to_index(size, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
+    std::memcpy(_scan->buf->data(), &doc, size);
+    return CacheVC::unmarshal_alternates(reinterpret_cast<Doc *>(_scan->buf->data()), _scan->buf);
+  }
+
+  StripeSM         *_stripe;
+  FragmentScan     *_scan; ///< @c nullptr once cancelled.
+  off_t             _start;
+  off_t             _end;
+  std::vector<bool> _has_heads; ///< For each chunk, whether a head starts in it.
+  int               _segment  = 0;
+  Next              _next     = Next::MAP;
+  off_t             _offset   = _start; ///< Of what is in @c _buf, or is to be read next.
+  int64_t           _size     = 0;      ///< How much is in @c _buf.
+  int64_t           _position = 0;      ///< What is next in @c _buf.
+  Ptr<IOBufferData> _buf;
+  AIOCallback       _io;
+  Event            *_trigger    = nullptr;
+  bool              _is_reading = false;
+};
+
+bool
+StripeEngine::next(FragmentScan &scan)
+{
+  auto *walk = static_cast<Walk *>(scan.pending);
+  if (!walk) {
+    walk         = new Walk(_stripe, &scan);
+    scan.pending = walk;
+  }
+  scan.status = FragmentStatus::WAITING;
+  return walk->advance();
+}
+
+void
+StripeEngine::cancel(FragmentScan &scan)
+{
+  if (scan.pending) {
+    static_cast<Walk *>(std::exchange(scan.pending, nullptr))->cancel();
+  }
+  scan.status = FragmentStatus::NONE;
+}
+
+bool
+StripeEngine::is_current(CacheKey const &key, FragmentRef ref)
+{
+  ink_assert(_stripe->mutex->thread_holding == this_ethread());
+  Dir        dir;
+  Dir const *last_collision = nullptr;
+  while (_stripe->directory.probe(&key, _stripe, &dir, &last_collision)) {
+    if (ref_to(dir) == ref) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool
+StripeEngine::may_have(CacheKey const &key)
+{
+  Dir            dir;
+  Presence const presence = _stripe->find_entry(&key, &dir);
+  if (presence != Presence::UNKNOWN) {
+    return presence == Presence::FOUND;
+  }
+  STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+  Dir const *last_collision = nullptr;
+  return !lock.is_locked() || _stripe->directory.probe(&key, _stripe, &dir, &last_collision);
 }
 
 /// Call @a f with the stripe lock, now or as soon as that can be had.

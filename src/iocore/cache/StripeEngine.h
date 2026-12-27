@@ -103,6 +103,10 @@ public:
   bool replace(CacheKey const &key, FragmentRef ref, FragmentRef old) override;
   bool is_behind() const override;
   bool remove(CacheKey const &key, FragmentRef ref) override;
+  bool is_current(CacheKey const &key, FragmentRef ref) override;
+  bool may_have(CacheKey const &key) override;
+  bool next(FragmentScan &scan) override;
+  void cancel(FragmentScan &scan) override;
   void keep(FragmentRef ref) override;
   void release(FragmentRef ref) override;
 
@@ -118,6 +122,7 @@ public:
 
 private:
   class Load;
+  class Walk;
   enum class Step { DONE, STRIPE_BUSY, NEEDS_DISK };
 
   Step _advance(FragmentRead &read, Search &search);

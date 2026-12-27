@@ -159,6 +159,39 @@ public:
     return true;
   }
 
+  bool
+  is_current(CacheKey const &key, FragmentRef ref) override
+  {
+    return published(key) == ref;
+  }
+
+  bool
+  may_have(CacheKey const &key) override
+  {
+    return static_cast<bool>(published(key));
+  }
+
+  bool
+  next(FragmentScan &scan) override
+  {
+    if (answers == Answers::AT_ONCE) {
+      _answer(scan);
+      return true;
+    }
+    auto *wait   = new ScanWait(*this, scan);
+    scan.pending = wait;
+    scan.status  = FragmentStatus::WAITING;
+    this_ethread()->schedule_imm(wait);
+    return false;
+  }
+
+  void
+  cancel(FragmentScan &scan) override
+  {
+    CHECK(!scan.pending);
+    scan.status = FragmentStatus::NONE;
+  }
+
   void
   keep(FragmentRef ref) override
   {
@@ -264,6 +297,27 @@ private:
     FragmentWrite &_write;
   };
 
+  struct ScanWait : public Continuation {
+    ScanWait(MemoryEngine &engine, FragmentScan &scan) : Continuation(scan.reader->mutex.get()), _engine(engine), _scan(scan)
+    {
+      SET_HANDLER(&ScanWait::done);
+    }
+
+    int
+    done(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+    {
+      Continuation *reader = _scan.reader;
+      _scan.pending        = nullptr;
+      _engine._answer(_scan);
+      delete this;
+      return reader->handleEvent(FRAGMENT_EVENT_READ, nullptr);
+    }
+
+  private:
+    MemoryEngine &_engine;
+    FragmentScan &_scan;
+  };
+
   static Id
   _id(CacheKey const &key)
   {
@@ -288,6 +342,26 @@ private:
     if (read.kind == FragmentKind::EARLIEST) {
       ++held;
     }
+  }
+
+  /// The heads are gone through in the order of their keys.
+  void
+  _answer(FragmentScan &scan)
+  {
+    auto spot = scan.ref ? _published.upper_bound(_id(scan.key)) : _published.begin();
+    for (; spot != _published.end(); ++spot) {
+      Ptr<IOBufferData> const &buf = _stored.at(spot->second.words[0]);
+      Doc const               *doc = reinterpret_cast<Doc const *>(buf->data());
+      if (doc->hlen && _id(doc->first_key) == spot->first) {
+        scan.status = FragmentStatus::FOUND;
+        scan.key    = doc->first_key;
+        scan.ref    = spot->second;
+        scan.buf    = buf;
+        return;
+      }
+    }
+    scan.status = FragmentStatus::ABSENT;
+    scan.ref    = {};
   }
 
   void
@@ -347,6 +421,42 @@ constexpr Case CASES[] = {
   {"no later fragment, later", LARGE, Answers::LATER,   LATER_ONE, NOT_EXPIRING, VC_EVENT_ERROR,               0, 1},
 };
 
+/// Counts the alternates that a scan offers.
+class ScanCounter : public Continuation
+{
+public:
+  explicit ScanCounter(ProxyMutex *mutex) : Continuation(mutex) { SET_HANDLER(&ScanCounter::handle); }
+
+  int
+  handle(int event, void *data)
+  {
+    switch (event) {
+    case CACHE_EVENT_SCAN:
+      vc = static_cast<CacheVConnection *>(data);
+      break;
+    case CACHE_EVENT_SCAN_OBJECT:
+      ++n_offered;
+      if (on_offer) {
+        return std::exchange(on_offer, nullptr)(*static_cast<HTTPInfo *>(data));
+      }
+      break;
+    case CACHE_EVENT_SCAN_OPERATION_FAILED:
+      ++n_failed;
+      break;
+    default:
+      last_event = event;
+    }
+    return CACHE_SCAN_RESULT_CONTINUE;
+  }
+
+  CacheVConnection              *vc = nullptr;
+  std::function<int(HTTPInfo &)> on_offer; ///< Is asked what to do with the first alternate.
+
+  int n_offered  = 0;
+  int n_failed   = 0;
+  int last_event = 0;
+};
+
 class Script : public ScriptBase
 {
 public:
@@ -381,6 +491,8 @@ public:
 
     _then([this] { return _engine.is_keeping_all = false, true; });
     for (Answers answers : {Answers::AT_ONCE, Answers::LATER}) {
+      _add_scan(answers);
+      _add_scan_of_replaced(answers);
       _add_alternates(answers);
       _add_remove(answers);
       _add_failing_store(answers, 1);
@@ -603,6 +715,66 @@ private:
     _then([this] { return _remover->last_event != 0; });
   }
 
+  /// A scan gets what is stored, and leaves out an alternate whose body is lost.
+  void
+  _add_scan(Answers answers)
+  {
+    for (bool is_lost : {false, true}) {
+      _then([=, this] {
+        _reset(answers);
+        if (is_lost) {
+          _lost = _engine.published(_large.fragments[EARLIEST]);
+          _engine.lose(_large.fragments[EARLIEST]);
+        }
+        _scanner = std::make_unique<ScanCounter>(this->mutex.get());
+        cacheProcessor.scan(_scanner.get(), std::string_view{}, 1024 * 1024 * 1024);
+        return true;
+      });
+      _then([this] { return _scanner->last_event != 0; });
+      _then([=, this] {
+        CAPTURE(is_lost);
+        CHECK(_scanner->last_event == CACHE_EVENT_SCAN_DONE);
+        // Each stripe has the same engine here.
+        CHECK(_scanner->n_offered == (is_lost ? 1 : 2) * gnstripes);
+        if (is_lost) {
+          _engine.publish(_large.fragments[EARLIEST], _lost, {});
+        }
+        return true;
+      });
+    }
+  }
+
+  /// A head that was replaced since the scan came to it is not overwritten.
+  void
+  _add_scan_of_replaced(Answers answers)
+  {
+    _then([=, this] {
+      _reset(answers);
+      _scanner           = std::make_unique<ScanCounter>(this->mutex.get());
+      _scanner->on_offer = [this](HTTPInfo &info) {
+        _scanned = generate_key(info).hash;
+        _lost    = _engine.published(_scanned);
+        _engine.lose(_scanned);
+        _engine.publishes.clear();
+        HTTPInfo changed; // The cache takes this over.
+        changed.copy(&info);
+        cache_set_http_info(_scanner->vc, &changed);
+        return CACHE_SCAN_RESULT_UPDATE;
+      };
+      cacheProcessor.scan(_scanner.get(), std::string_view{}, 1024 * 1024 * 1024);
+      return true;
+    });
+    _then([this] { return _scanner->last_event != 0; });
+    _then([this] {
+      CHECK(_scanner->last_event == CACHE_EVENT_SCAN_DONE);
+      CHECK(_scanner->n_failed == 1);
+      CHECK(_engine.publishes.empty());
+      CHECK(!_engine.published(_scanned));
+      _engine.publish(_scanned, _lost, {});
+      return true;
+    });
+  }
+
   void
   _reset(Answers answers)
   {
@@ -720,18 +892,21 @@ private:
     });
   }
 
-  MemoryEngine             _engine;
-  Object                   _small{"http://engine.example.com/small", SMALL};
-  Object                   _large{"http://engine.example.com/large", LARGE};
-  Object                   _html{"http://engine.example.com/two", SMALL};
-  Object                   _image{"http://engine.example.com/two", LARGE, "image/jpeg"};
-  FragmentRef              _html_ref; ///< The head when only @c _html was written.
-  CacheKey                 _image_key;
-  size_t                   _n_published = 0;
-  std::unique_ptr<Reader>  _reader;
-  std::unique_ptr<Remover> _remover;
-  std::unique_ptr<Writer>  _writer;
-  int64_t                  _active = 0; ///< How many reads there were.
+  MemoryEngine                 _engine;
+  Object                       _small{"http://engine.example.com/small", SMALL};
+  Object                       _large{"http://engine.example.com/large", LARGE};
+  Object                       _html{"http://engine.example.com/two", SMALL};
+  Object                       _image{"http://engine.example.com/two", LARGE, "image/jpeg"};
+  FragmentRef                  _html_ref; ///< The head when only @c _html was written.
+  CacheKey                     _image_key;
+  size_t                       _n_published = 0;
+  std::unique_ptr<Reader>      _reader;
+  std::unique_ptr<Remover>     _remover;
+  std::unique_ptr<ScanCounter> _scanner;
+  FragmentRef                  _lost; ///< What a test took out, to be put back.
+  CacheKey                     _scanned;
+  std::unique_ptr<Writer>      _writer;
+  int64_t                      _active = 0; ///< How many reads there were.
 };
 } // namespace
 

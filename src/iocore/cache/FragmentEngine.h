@@ -141,6 +141,24 @@ struct FragmentWrite {
   void copy_to(Doc *doc) const;
 };
 
+/** A walk over the heads that are stored, and the one it has come to.
+
+    It belongs to the reader, which must cancel it if it goes away before the end.
+ */
+struct FragmentScan {
+  Continuation *reader = nullptr; ///< Is sent @c FRAGMENT_EVENT_READ, unless the answer came at once. The caller holds its lock.
+
+  /// @name Answered by the engine
+  /// @{
+  FragmentStatus    status = FragmentStatus::NONE; ///< It is @c ABSENT after the last.
+  CacheKey          key;                           ///< Of the object.
+  FragmentRef       ref;
+  Ptr<IOBufferData> buf; ///< The start of the Doc, which has its alternates, decoded, but not its data.
+  /// @}
+
+  void *pending = nullptr; ///< For the engine, until the end.
+};
+
 constexpr int FRAGMENT_EVENT_READ   = AIO_EVENT_DONE;
 constexpr int FRAGMENT_EVENT_STORED = AIO_EVENT_DONE;
 
@@ -219,6 +237,24 @@ public:
       @return @c false if it is known not to be there any more.
    */
   virtual bool remove(CacheKey const &key, FragmentRef ref) = 0;
+
+  /// Whether @a ref is what is found by @a key. The caller has the lock of the open directory.
+  virtual bool is_current(CacheKey const &key, FragmentRef ref) = 0;
+
+  /// Whether anything could be found by @a key, as far as that takes no time to tell. If not then nothing is.
+  virtual bool may_have(CacheKey const &key) = 0;
+
+  /** Go on to the next head that has alternates.
+
+      Each that is there all along is come to once, in any order. One that is stored or removed meanwhile may be or may not. The
+      engine can leave out what it has not had the time to put in its final place.
+
+      @return @c false if this will call the reader when it is done, and @c true if it is already.
+   */
+  virtual bool next(FragmentScan &scan) = 0;
+
+  /// End a scan, whatever its status. The reader is not called.
+  virtual void cancel(FragmentScan &scan) = 0;
 
   /// Store a fragment again if it would be lost soon. This can be done later.
   virtual void keep(FragmentRef ref) = 0;

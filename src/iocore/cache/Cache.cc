@@ -568,9 +568,9 @@ Cache::scan(Continuation *cont, std::string_view hostname, int KB_per_second)
   /* do we need to make a copy */
   c->hostname        = hostname;
   c->op_type         = static_cast<int>(CacheOpType::Scan);
-  c->buf             = new_IOBufferData(BUFFER_SIZE_FOR_XMALLOC(SCAN_BUF_SIZE), MEMALIGNED);
+  c->scan            = std::make_unique<FragmentScan>();
+  c->scan->reader    = c;
   c->scan_msec_delay = (SCAN_BUF_SIZE / KB_per_second);
-  c->offset          = 0;
   SET_CONTINUATION_HANDLER(c, &CacheVC::scanStripe);
   eventProcessor.schedule_in(c, HRTIME_MSECONDS(c->scan_msec_delay));
   cont->handleEvent(CACHE_EVENT_SCAN, c);
