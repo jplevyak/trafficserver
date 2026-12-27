@@ -884,6 +884,16 @@ StripeWrite::StripeWrite(StripeSM *stripe, FragmentWrite *write)
 bool
 StripeWrite::start()
 {
+  if (!_stripe->reserve_backlog(*this)) {
+    count_hit(cache_rsb.write_backlog_failure, _stripe->cache_vol->vol_rsb.write_backlog_failure);
+    return true;
+  }
+  return this->_queue();
+}
+
+bool
+StripeWrite::_queue()
+{
   STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
   if (!lock.is_locked()) {
     count_stripe_lock_contention(_stripe);
@@ -892,10 +902,7 @@ StripeWrite::start()
     return false;
   }
   SET_HANDLER(&StripeWrite::_done);
-  if (!_stripe->add_writer(this)) {
-    count_hit(cache_rsb.write_backlog_failure, _stripe->cache_vol->vol_rsb.write_backlog_failure);
-    return true;
-  }
+  _stripe->queue_writer(this);
   return !_stripe->is_io_in_progress() && _stripe->aggWrite(EVENT_CALL, this) == EVENT_RETURN;
 }
 
@@ -910,7 +917,7 @@ StripeWrite::answer()
 int
 StripeWrite::_retry(int event, void *data)
 {
-  return this->start() ? this->_done(event, data) : EVENT_CONT;
+  return this->_queue() ? this->_done(event, data) : EVENT_CONT;
 }
 
 int

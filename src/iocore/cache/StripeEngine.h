@@ -60,6 +60,9 @@ public:
   bool              is_copied = false;   ///< To the write buffer.
 
 private:
+  /// What start() does once this counts as backlog, and again until it gets the stripe lock. Returns the same.
+  bool _queue();
+
   int _retry(int event, void *data);
   int _done(int event, void *data);
 

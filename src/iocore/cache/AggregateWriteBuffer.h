@@ -145,7 +145,7 @@ public:
 private:
   Queue<StripeWrite, Continuation::Link_link> _pending_writers;
   char                                       *_buffer = nullptr;
-  std::atomic<int>                            _bytes_pending_aggregation{0}; ///< Changed with the stripe lock, read without.
+  std::atomic<int>                            _bytes_pending_aggregation{0}; ///< Needs no lock.
   int                                         _buffer_pos = 0;
 };
 

@@ -110,7 +110,8 @@ struct CacheVC;
 
 // OpenDir
 
-#define OPEN_DIR_BUCKETS   256
+#define OPEN_DIR_BUCKETS   4096
+#define OPEN_DIR_LOCKS     256
 #define OPEN_DIR_OCCUPANCY 4096
 
 struct EvacuationBlock;
@@ -274,7 +275,7 @@ enum class Presence {
     A Lock protects each entry, and the state of its object that the writers share.
  */
 struct OpenDir final : public FragmentMoveListener {
-  /** The lock for the objects of one bucket.
+  /** The lock for the objects of some of the buckets.
 
       The stripe takes this while it is locked itself, so never use the stripe or its fragment engine while holding one. Others
       wait for it without giving up the thread, so do not call a user of the cache either.
@@ -282,7 +283,7 @@ struct OpenDir final : public FragmentMoveListener {
   class Lock
   {
   public:
-    Lock(OpenDir const &dir, CryptoHash const &key) : _lock(dir._locks[bucket_of(key)], std::defer_lock)
+    Lock(OpenDir const &dir, CryptoHash const &key) : _lock(dir._locks[bucket_of(key) % OPEN_DIR_LOCKS], std::defer_lock)
     {
       ink_assert(!is_held);
       _lock.lock();
@@ -364,7 +365,7 @@ struct OpenDir final : public FragmentMoveListener {
   FragmentRef current(CacheKey const &key, FragmentRef ref) const override;
 
 private:
-  mutable std::mutex _locks[OPEN_DIR_BUCKETS];
+  mutable std::mutex _locks[OPEN_DIR_LOCKS];
 };
 
 /** Writes the directories of its stripes to disk, one stripe after another.

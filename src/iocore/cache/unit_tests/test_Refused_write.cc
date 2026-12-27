@@ -1,6 +1,6 @@
 /** @file
 
-  Checks what the cache has of an object when one of two writers can't store its headers
+  Checks which writes are refused because of a backlog, and what the cache has of an object when one of two writers is
 
   @par License
 
@@ -22,7 +22,9 @@
  */
 
 #include "main.h"
+#include "stripe_lock_holder.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -222,6 +224,57 @@ private:
   MockReadPolicy         _policy;
 };
 
+/// Stores fragments that are not part of any object.
+class FragmentWriter : public Continuation
+{
+public:
+  static constexpr uint32_t SIZE = 256 * 1024;
+
+  FragmentWriter() : Continuation(new_ProxyMutex())
+  {
+    _block = new_IOBufferBlock();
+    _block->alloc(iobuffer_size_to_index(SIZE, MAX_BUFFER_SIZE_INDEX));
+    _block->fill(SIZE);
+    SET_HANDLER(&FragmentWriter::handle);
+  }
+
+  /// Returns what is known of it at once.
+  StoreStatus
+  store(StripeSM *stripe, bool has_readers)
+  {
+    SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
+    FragmentWrite &write = _writes.emplace_back();
+    rand_CacheKey(&write.object_key);
+    rand_CacheKey(&write.key);
+    write.kind        = FragmentKind::BODY;
+    write.data        = _block;
+    write.data_size   = SIZE;
+    write.object_size = SIZE;
+    write.has_readers = has_readers;
+    write.writer      = this;
+    stripe->fragments->store(write);
+    return write.status;
+  }
+
+  int
+  count(StoreStatus status)
+  {
+    SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
+    return std::count_if(_writes.begin(), _writes.end(), [&](FragmentWrite const &write) { return write.status == status; });
+  }
+
+private:
+  int
+  handle(int event, void * /* data ATS_UNUSED */)
+  {
+    REQUIRE(event == FRAGMENT_EVENT_STORED);
+    return EVENT_DONE;
+  }
+
+  Ptr<IOBufferBlock>       _block;
+  std::list<FragmentWrite> _writes;
+};
+
 /// Runs the cases, as steps that are each repeated until they return @c true.
 class RefusedWrites : public CacheInit
 {
@@ -232,6 +285,7 @@ public:
     for (RefusedCase const &test : CASES) {
       _add(test);
     }
+    _add_backlog_without_lock();
     SET_HANDLER(&RefusedWrites::_next);
     this_ethread()->schedule_imm(this);
     return EVENT_DONE;
@@ -275,6 +329,39 @@ private:
     _then([&, this] {
       CAPTURE(test.description, _reader->object_size, _reader->n_read);
       CHECK(_reader->last_event == CACHE_EVENT_OPEN_READ_FAILED);
+      return true;
+    });
+  }
+
+  /// Fragments that wait for the stripe lock are limited as those in the queue are.
+  void
+  _add_backlog_without_lock()
+  {
+    static constexpr int MAX_WAITING = AGG_SIZE / FragmentWriter::SIZE; // What fits if there is to be no backlog.
+    _then([this] {
+      StripeSM *stripe = gstripes[0];
+      REQUIRE(stripe->get_bytes_pending_aggregation() == 0);
+      StripeLockHolder holder{stripe->mutex.get()};
+      REQUIRE(holder.held());
+      int const limit     = std::exchange(cache_config_agg_write_backlog, 0);
+      int       n_waiting = 0;
+      while (n_waiting <= MAX_WAITING && _fragments.store(stripe, false) == StoreStatus::WAITING) {
+        ++n_waiting;
+      }
+      CHECK(n_waiting > 0);
+      CHECK(n_waiting <= MAX_WAITING);
+      CHECK(_fragments.count(StoreStatus::FAILED) == 1);
+      CHECK(stripe->get_bytes_pending_aggregation() <= AGG_SIZE);
+      CHECK(stripe->fragments->is_behind());
+      // Someone waits for this one.
+      CHECK(_fragments.store(stripe, true) == StoreStatus::WAITING);
+      cache_config_agg_write_backlog = limit;
+      return true;
+    });
+    _then([this] { return _fragments.count(StoreStatus::WAITING) == 0; });
+    _then([this] {
+      CHECK(_fragments.count(StoreStatus::FAILED) == 1);
+      CHECK(gstripes[0]->get_bytes_pending_aggregation() == 0);
       return true;
     });
   }
@@ -338,13 +425,14 @@ private:
   }
 
   std::list<Writer>                 _writers;
+  FragmentWriter                    _fragments;
   std::unique_ptr<Reader>           _reader;
   std::deque<std::function<bool()>> _steps;
   int                               _polls = 0; ///< How often the step was repeated.
 };
 } // namespace
 
-TEST_CASE("An alternate whose write is refused is not stored by another writer", "[cache]")
+TEST_CASE("Writes are refused if there is a backlog, and no other writer stores what is refused", "[cache]")
 {
   init_cache(256 * 1024 * 1024);
   this_ethread()->schedule_imm(new RefusedWrites);

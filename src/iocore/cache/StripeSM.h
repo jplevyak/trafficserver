@@ -269,6 +269,17 @@ public:
    */
   bool add_writer(StripeWrite *write);
 
+  /** The first half of add_writer(), which needs no lock.
+
+      A fragment that waits for the lock takes up memory just as one in the queue does, so it is part of the backlog.
+
+      @return @c false if add_writer() would fail. Otherwise the caller must queue_writer() it.
+   */
+  bool reserve_backlog(StripeWrite const &write);
+
+  /// The second half of add_writer().
+  void queue_writer(StripeWrite *write);
+
   /**
    * Sync the stripe meta data to memory for shutdown.
    *

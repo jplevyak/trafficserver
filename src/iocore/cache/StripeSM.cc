@@ -1201,40 +1201,45 @@ StripeSM::evacuateWrite(StripeEvacuator *evacuator, int event, Event *e)
 }
 
 bool
-StripeSM::add_writer(StripeWrite *stripe_write)
+StripeSM::reserve_backlog(StripeWrite const &stripe_write)
 {
-  ink_assert(stripe_write && stripe_write->write);
-  FragmentWrite const &write = *stripe_write->write;
-  this->_write_buffer.add_bytes_pending_aggregation(stripe_write->size);
-  // An extra AGG_SIZE is added to the backlog here, but not in
-  // open_write, at the time I'm writing this comment. I venture to
-  // guess that because the stripe lock may be released between
-  // open_write and add_writer (I have checked this), the number of
-  // bytes pending aggregation lags and is inaccurate. Therefore the
-  // check in open_write is too permissive, and once we get to add_writer
-  // and update our bytes pending, we may discover we have more backlog
-  // than we thought we did. The solution to the problem was to permit
-  // an aggregation buffer extra of backlog here. That's my analysis.
+  ink_assert(stripe_write.write);
+  FragmentWrite const &write = *stripe_write.write;
+  this->_write_buffer.add_bytes_pending_aggregation(stripe_write.size);
+  // An extra AGG_SIZE is added to the backlog here, but not in open_write(). Many writes can be let in there before any of
+  // them has data to count, so there can be more by now than there seemed to be.
   bool agg_error =
-    (stripe_write->size > AGG_SIZE || write.header_size + sizeof(Doc) > MAX_FRAG_SIZE ||
+    (stripe_write.size > AGG_SIZE || write.header_size + sizeof(Doc) > MAX_FRAG_SIZE ||
      (!write.has_readers && (this->_write_buffer.get_bytes_pending_aggregation() > cache_config_agg_write_backlog + AGG_SIZE) &&
       write.data_size));
 #ifdef CACHE_AGG_FAIL_RATE
-  agg_error = agg_error || ((uint32_t)mutex->thread_holding->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
+  agg_error = agg_error || ((uint32_t)this_ethread()->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
 #endif
-
   if (agg_error) {
-    this->_write_buffer.add_bytes_pending_aggregation(-static_cast<int>(stripe_write->size));
-  } else {
-    ink_assert(stripe_write->size <= AGG_SIZE);
-    if (write.is_urgent) {
-      this->get_pending_writers().push(stripe_write);
-    } else {
-      this->get_pending_writers().enqueue(stripe_write);
-    }
+    this->_write_buffer.add_bytes_pending_aggregation(-static_cast<int>(stripe_write.size));
   }
-
   return !agg_error;
+}
+
+void
+StripeSM::queue_writer(StripeWrite *stripe_write)
+{
+  ink_assert(stripe_write->size <= AGG_SIZE);
+  if (stripe_write->write->is_urgent) {
+    this->get_pending_writers().push(stripe_write);
+  } else {
+    this->get_pending_writers().enqueue(stripe_write);
+  }
+}
+
+bool
+StripeSM::add_writer(StripeWrite *stripe_write)
+{
+  if (!this->reserve_backlog(*stripe_write)) {
+    return false;
+  }
+  this->queue_writer(stripe_write);
+  return true;
 }
 
 void
