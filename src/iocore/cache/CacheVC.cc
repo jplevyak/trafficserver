@@ -333,6 +333,7 @@ CacheVC::scanStripe(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     return free_CacheVC(this);
   }
 
+  StripeSM *const                              last = stripe;
   ReplaceablePtr<CacheHostTable>::ScopedReader hosttable(&theCache->hosttable);
 
   const CacheHostRecord *rec = hosttable->getGenHostRec();
@@ -359,6 +360,13 @@ CacheVC::scanStripe(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     goto Ldone;
   }
 Lcont:
+  // free_CacheVC() takes this out of the count of the volume that it has then.
+  if (last) {
+    ts::Metrics::Gauge::decrement(last->cache_vol->vol_rsb.status[op_type].active);
+  } else {
+    ts::Metrics::Gauge::increment(cache_rsb.status[op_type].active);
+  }
+  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[op_type].active);
   SET_HANDLER(&CacheVC::scanObject);
   eventProcessor.schedule_in(this, HRTIME_MSECONDS(scan_msec_delay));
   return EVENT_CONT;

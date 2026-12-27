@@ -41,15 +41,18 @@ constexpr int64_t SMALL  = 2 * 1024;         ///< Is stored in the head.
 constexpr int64_t LARGE  = 3 * 1024 * 1024;  ///< Has several fragments after the head.
 constexpr int64_t FILLER = 10 * 1024 * 1024; ///< Pushes what was written before it to disk, which is all that a scan looks at.
 
-constexpr int    N_BULKY     = 240;
-constexpr int    BATCH       = 20;
-constexpr int    PADS        = 4;
-constexpr size_t PAD_SIZE    = 15 * 1000;          ///< With this, some heads reach over the end of what a scan reads at once.
-constexpr int    SCAN_RATE   = 1024 * 1024 * 1024; ///< KB per second, so high that the scan never waits.
-constexpr char   HTML[]      = "text/html;charset=utf-8";
-constexpr char   IMAGE[]     = "image/jpeg";
-constexpr char   SERVER[]    = "scan-test";
-constexpr char   BULKY_URL[] = "http://bulky.example.com/";
+constexpr int    N_BULKY   = 240;
+constexpr int    BATCH     = 20;
+constexpr int    PADS      = 4;
+constexpr size_t PAD_SIZE  = 15 * 1000;          ///< With this, some heads reach over the end of what a scan reads at once.
+constexpr int    SCAN_RATE = 1024 * 1024 * 1024; ///< KB per second, so high that the scan never waits.
+constexpr std::pair<int64_t, int64_t> NOT_ACTIVE{0, 0};
+constexpr std::pair<int64_t, int64_t> ONE_ACTIVE{1, 1};
+
+constexpr char HTML[]      = "text/html;charset=utf-8";
+constexpr char IMAGE[]     = "image/jpeg";
+constexpr char SERVER[]    = "scan-test";
+constexpr char BULKY_URL[] = "http://bulky.example.com/";
 
 /// Scans the cache, and counts what it is offered.
 class Scanner : public Continuation
@@ -129,6 +132,15 @@ public:
   }
 
 private:
+  /// How many scans there are, for the cache and for the volume that has the objects.
+  std::pair<int64_t, int64_t>
+  _n_active() const
+  {
+    int const type = static_cast<int>(CacheOpType::Scan);
+    return {ts::Metrics::Gauge::load(cache_rsb.status[type].active),
+            ts::Metrics::Gauge::load(_kept.stripe()->cache_vol->vol_rsb.status[type].active)};
+  }
+
   void
   _write(Object &object, bool is_concurrent = false)
   {
@@ -169,6 +181,7 @@ private:
       CAPTURE(description);
       CHECK(_scanner->last_event == CACHE_EVENT_SCAN_DONE);
       CHECK(_scanner->result == nullptr);
+      CHECK(_n_active() == NOT_ACTIVE);
       check();
       return true;
     });
@@ -247,6 +260,7 @@ private:
     _add_scan(
       "changes",
       [this](std::string const &name, HTTPInfo &info) {
+        CHECK(_n_active() == ONE_ACTIVE);
         if (name == Scanner::name_of(_single.info) || name == Scanner::name_of(_large.info)) {
           return CACHE_SCAN_RESULT_DELETE;
         }
@@ -330,6 +344,7 @@ private:
       _then([this] {
         CHECK(_n_offered == N_WANTED);
         CHECK(_scanner->last_event == 0);
+        CHECK(_n_active() == NOT_ACTIVE);
         return true;
       });
     }
