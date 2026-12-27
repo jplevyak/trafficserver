@@ -29,6 +29,7 @@
 #include "AggregateWriteBuffer.h"
 #include "PreservationTable.h"
 #include "Stripe.h"
+#include "StripeEngine.h"
 
 #include "iocore/eventsystem/EThread.h"
 
@@ -132,6 +133,8 @@ public:
 
   OpenDir              open_dir;
   RamCache            *ram_cache = nullptr;
+  StripeEngine         stripe_engine{this};
+  FragmentEngine      *fragments = &stripe_engine; ///< Where the fragments of objects are read from.
   DLL<EvacuationBlock> lookaside[LOOKASIDE_SIZE];
   CacheEvacuateDocVC  *doc_evacuator = nullptr;
 
@@ -157,17 +160,15 @@ public:
   int           open_write(CacheVC *cont, int allow_if_writers, int max_writers);
   int           open_write_lock(CacheVC *cont, int allow_if_writers, int max_writers);
   int           close_write(CacheVC *cont);
-  int           begin_read(CacheVC *cont) const;
   OpenDirEntry *open_read(const CryptoHash *key) const;
 
-  /** Look for an object without the stripe lock, so that readers do not wait for the stripe.
+  /** Look for a directory entry without the stripe lock.
 
-      @param[out] entry If the object is found, a copy of the first entry that could be for @a key, which is valid. As with
-      any entry, the document can be for another key.
-      @return This was so at some time during the call. An object with a writer is never @c FOUND or @c ABSENT.
+      @param[out] entry If one is found, a copy of the first that could be for @a key, which is valid. As with any entry, the
+      document can be for another key.
+      @return This was so at some time during the call.
    */
-  Presence look_up(const CacheKey *key, Dir *entry) const;
-  int      close_read(CacheVC *cont) const;
+  Presence find_entry(const CacheKey *key, Dir *entry) const;
 
   int clear_dir_aio();
   int clear_dir();
@@ -337,14 +338,11 @@ StripeSM::open_read(const CryptoHash *key) const
 }
 
 inline Presence
-StripeSM::look_up(const CacheKey *key, Dir *entry) const
+StripeSM::find_entry(const CacheKey *key, Dir *entry) const
 {
   std::atomic<uint32_t> const &version = directory.versions[key->slice32(0) % directory.segments].value;
   uint32_t const               before  = version.load(std::memory_order_acquire);
-
-  // A writer adds the entry before it leaves the open directory. So look for the writer between the loads of the version:
-  // if it left before that, then either its entry is seen or the version is different.
-  if ((before & 1) != 0 || open_dir.may_be_open(*key)) {
+  if ((before & 1) != 0) {
     return Presence::UNKNOWN;
   }
   Presence found = directory.find_first(key, entry);

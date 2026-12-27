@@ -282,6 +282,8 @@ free_CacheVCCommon(CacheVC *cont)
   cont->mutex.clear();
   cont->buf.clear();
   cont->first_buf.clear();
+  ink_assert(!cont->fragment_read.is_waiting());
+  cont->fragment_read.buf.clear();
   cont->blocks.clear();
   cont->writer_buf.clear();
   cont->alternate_index = CACHE_ALT_INDEX_DEFAULT;

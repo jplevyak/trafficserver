@@ -28,8 +28,6 @@
 #include "tscore/InkErrno.h"
 #include "ts/ats_probe.h"
 
-#include <cstdlib>
-
 #ifdef DEBUG
 #include "iocore/eventsystem/EThread.h"
 #endif
@@ -46,8 +44,6 @@ DbgCtl dbg_ctl_cache_read_agg{"cache_read_agg"};
 DbgCtl dbg_ctl_cache_hit_evac{"cache_hit_evac"};
 
 #endif
-
-constexpr int MAX_READ_RECURSION_DEPTH = 10;
 
 bool
 is_read_while_writer_enabled(const CacheReadPolicy *policy)
@@ -76,25 +72,32 @@ read_while_writer_retry_delay(const CacheReadPolicy *policy)
   return cache_read_while_writer_retry_delay;
 }
 
-// Per-thread recursion counter for openReadStartEarliest. The counter must
-// outlive the CacheVC because the recursive handleEvent below can free `this`,
-// after which any access through a CacheVC member would be a use-after-free.
-thread_local int t_read_recursive = 0;
-
-// Test hook: when the env variable ATS_TEST_FORCE_CORRUPT_DOC is set at startup
-// every doc read is treated as having a bad magic, which drives
-// openReadStartEarliest into the recursive Lread path. When an inner recursion
-// level falls into free_CacheVC the outer frame then touches the recursion
-// counter through the freed `this`; reaching the depth limit is not required to
-// trigger it. Used by the Uranium test reproducer to observe the recursive-read
-// use-after-free (ASan build) on the unfixed sources.
-#if TS_HAS_TESTS
-static bool const test_force_corrupt_doc = std::getenv("ATS_TEST_FORCE_CORRUPT_DOC") != nullptr;
-#else
-static constexpr bool test_force_corrupt_doc = false;
-#endif
-
 } // end anonymous namespace
+
+bool
+CacheVC::read_fragment(CacheKey const &fragment_key, FragmentKind kind)
+{
+  if (fragment_read.status == FragmentStatus::NONE) {
+    fragment_read.key         = fragment_key;
+    fragment_read.kind        = kind;
+    fragment_read.object_size = doc_len;
+    fragment_read.reader      = this;
+    return stripe->fragments->read(fragment_read);
+  }
+  return !fragment_read.is_waiting();
+}
+
+FragmentRef
+CacheVC::take_fragment()
+{
+  ink_assert(fragment_read.status == FragmentStatus::FOUND);
+  buf                  = std::move(fragment_read.buf);
+  doc_pos              = 0;
+  f.doc_from_ram_cache = fragment_read.is_from_memory;
+  f.compressed_in_ram  = fragment_read.was_compressed;
+  fragment_read.status = FragmentStatus::NONE;
+  return fragment_read.ref;
+}
 
 uint32_t
 CacheVC::load_alternates(CacheAlternateVector *info, Doc *doc, RefCountObj *block_ptr)
@@ -338,9 +341,6 @@ int
 CacheVC::openReadFromWriter(int event, Event *e)
 {
   if (!f.read_from_writer_called) {
-    // The assignment to last_collision as nullptr was
-    // made conditional after INKqa08411
-    last_collision = nullptr;
     // Let's restart the clock from here - the first time this a reader
     // gets in this state. Its possible that the open_read was called
     // before the open_write, but the reader could not get the volume
@@ -481,8 +481,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
         f.single_fragment = 1;
         doc_pos           = 0;
         earliest_key      = key;
-        dir_clean(&first_dir);
-        dir_clean(&earliest_dir);
+        first_ref = earliest_ref = FragmentRef{};
         SET_HANDLER(&CacheVC::openReadFromWriterMain);
         ts::Metrics::Counter::increment(cache_rsb.read_busy_success);
         ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_busy_success);
@@ -491,7 +490,6 @@ CacheVC::openReadFromWriter(int event, Event *e)
       }
       // want to snarf the new headers from the writer
       // and then continue as if nothing happened
-      last_collision = nullptr;
       MUTEX_RELEASE(writer_lock);
       SET_HANDLER(&CacheVC::openReadStartEarliest);
       return openReadStartEarliest(event, e);
@@ -501,8 +499,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
     key = write_vc->earliest_key;
   }
   if (write_vc->fragment) {
-    doc_len        = write_vc->vio.nbytes;
-    last_collision = nullptr;
+    doc_len = write_vc->vio.nbytes;
     DDbg(dbg_ctl_cache_read_agg, "%p: key: %X closed: %d, fragment: %d, len: %" PRIu64 " starting first fragment", this,
          first_key.slice32(1), write_vc->closed, write_vc->fragment, doc_len);
     MUTEX_RELEASE(writer_lock);
@@ -518,9 +515,8 @@ CacheVC::openReadFromWriter(int event, Event *e)
   doc_pos           = 0;
   earliest_key      = write_vc->earliest_key;
   ink_assert(earliest_key == key);
-  doc_len = write_vc->total_len;
-  dir_clean(&first_dir);
-  dir_clean(&earliest_dir);
+  doc_len   = write_vc->total_len;
+  first_ref = earliest_ref = FragmentRef{};
   DDbg(dbg_ctl_cache_read_agg, "%p: key: %X %X: single fragment read", this, first_key.slice32(1), key.slice32(0));
   MUTEX_RELEASE(writer_lock);
   SET_HANDLER(&CacheVC::openReadFromWriterMain);
@@ -586,122 +582,115 @@ CacheVC::openReadClose(int event, Event * /* e ATS_UNUSED */)
     }
     set_io_not_in_progress();
   }
-  // begin_read never preserves a single-fragment document, so unless it was marked for evacuation there is no stripe
-  // state to release.
-  if (f.single_fragment && !f.hit_evacuate) {
-    return free_CacheVC(this);
-  }
-  STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-  if (!lock.is_locked()) {
-    VC_SCHED_LOCK_RETRY();
-  }
-  if (f.hit_evacuate && stripe->dir_valid(&first_dir) && closed > 0) {
-    ink_assert(stripe->mutex->thread_holding == this_ethread());
-    if (f.single_fragment) {
-      stripe->force_evacuate_head(&first_dir, dir_pinned(&first_dir));
-    } else if (stripe->dir_valid(&earliest_dir)) {
-      stripe->force_evacuate_head(&first_dir, dir_pinned(&first_dir));
-      stripe->force_evacuate_head(&earliest_dir, dir_pinned(&earliest_dir));
+  FragmentEngine *fragments = stripe->fragments;
+  fragments->cancel(fragment_read);
+  if (f.hit_evacuate && closed > 0 && first_ref) {
+    fragments->keep(first_ref);
+    if (!f.single_fragment) {
+      fragments->keep(earliest_ref);
     }
   }
-  stripe->close_read(this);
+  if (f.is_earliest_held) {
+    fragments->release(earliest_ref);
+  }
   return free_CacheVC(this);
 }
 
 int
 CacheVC::openReadReadDone(int event, Event *e)
 {
-  Doc *doc = nullptr;
-
   cancel_trigger();
-  if (event == EVENT_IMMEDIATE) {
+  // A reenable while the fragment is read ends up here.
+  if (event == EVENT_IMMEDIATE || fragment_read.is_waiting() || fragment_read.status == FragmentStatus::NONE) {
     return EVENT_CONT;
   }
-  set_io_not_in_progress();
-  {
+
+  if (fragment_read.status == FragmentStatus::FOUND) {
+    this->take_fragment();
+    fragment++;
+    doc_pos = reinterpret_cast<Doc *>(buf->data())->prefix_len();
+    next_CacheKey(&key, &key);
+    SET_HANDLER(&CacheVC::openReadMain);
+    return openReadMain(event, e);
+  }
+
+  bool const is_absent        = fragment_read.status == FragmentStatus::ABSENT;
+  bool const had_other_object = fragment_read.had_other_object;
+  fragment_read.status        = FragmentStatus::NONE;
+  if (is_absent && write_vc) {
+    if (f.writer_left) {
+      SET_HANDLER(&CacheVC::openReadCheckWriter);
+      return openReadCheckWriter(event, e);
+    }
+    if (!had_other_object || writer_lock_retry < read_while_writer_max_retries(policy)) {
+      DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead retrying: %" PRId64, this, first_key.slice32(1), vio.ndone);
+      ATS_PROBE6(cache_rww_reader_starve, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), vio.ndone, doc_len,
+                 writer_lock_retry);
+      SET_HANDLER(&CacheVC::openReadNext);
+      VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy)); // wait for writer
+    }
+    DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead retries exhausted, bailing..: %" PRId64, this, first_key.slice32(1),
+         vio.ndone);
+    // Not EOS: a client that does not know the object's size takes that for its end. The document is not bad, only unfinished,
+    // so its directory entry stays.
+    return calluser(VC_EVENT_ERROR);
+  }
+
+  if (is_absent && !had_other_object && is_action_tag_set("cache")) {
+    ink_release_assert(false);
+  }
+  char       text[CRYPTO_HEX_SIZE];
+  auto const url = policy ? policy->describe() : std::string{};
+  Warning("Document %s truncated at %" PRId64 " of %" PRIu64 ", url[%s] .. clearing", earliest_key.toHexStr(text), vio.ndone,
+          doc_len, url.c_str());
+  stripe->fragments->remove(earliest_key, earliest_ref);
+  return calluser(VC_EVENT_ERROR);
+}
+
+/** The writer has left and there is no next fragment. So either it wrote all of the object, or it gave up.
+
+    Only in the first case is the first fragment still there.
+ */
+int
+CacheVC::openReadCheckWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
+{
+  cancel_trigger();
+  if (!this->read_fragment(earliest_key, FragmentKind::BODY)) {
+    return EVENT_CONT;
+  }
+  bool const is_complete = fragment_read.status == FragmentStatus::FOUND && fragment_read.ref == earliest_ref;
+  fragment_read.buf.clear();
+  fragment_read.status = FragmentStatus::NONE;
+  DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer %s: %" PRId64, this, first_key.slice32(1), is_complete ? "complete" : "aborted",
+       vio.ndone);
+  // If the client asks for more then this looks again.
+  SET_HANDLER(&CacheVC::openReadMain);
+  if (is_complete) {
+    doc_len = vio.ndone;
+    return calluser(VC_EVENT_EOS);
+  }
+  return calluser(VC_EVENT_ERROR);
+}
+
+/// Read the next fragment, whose key is @c key.
+int
+CacheVC::openReadNext(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
+{
+  cancel_trigger();
+  // Look for the writer first. Otherwise it could write this fragment, and leave, after that was looked for.
+  if (write_vc && !f.writer_left) {
     STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
     if (!lock.is_locked()) {
+      SET_HANDLER(&CacheVC::openReadNext);
       VC_SCHED_LOCK_RETRY();
     }
-    if (event == AIO_EVENT_DONE && !io.ok()) {
-      goto Lerror;
-    }
-    if (last_collision &&        // no missed lock
-        stripe->dir_valid(&dir)) // object still valid
-    {
-      doc = reinterpret_cast<Doc *>(buf->data());
-      if (doc->magic != DOC_MAGIC) {
-        char tmpstring[CRYPTO_HEX_SIZE];
-        if (doc->magic == DOC_CORRUPT) {
-          Warning("Middle: Doc checksum does not match for %s", key.toHexStr(tmpstring));
-        } else {
-          Warning("Middle: Doc magic does not match for %s", key.toHexStr(tmpstring));
-        }
-        goto Lerror;
-      }
-      if (doc->key == key) {
-        goto LreadMain;
-      }
-    }
-    if (last_collision && dir_offset(&dir) != dir_offset(last_collision)) {
-      last_collision = nullptr; // object has been/is being overwritten
-    }
-    if (stripe->directory.probe(&key, stripe, &dir, &last_collision)) {
-      int ret = do_read_call(&key);
-      if (ret == EVENT_RETURN) {
-        goto Lcallreturn;
-      }
-      return EVENT_CONT;
-    } else if (write_vc) {
-      if (writer_done()) {
-        last_collision = nullptr;
-        while (stripe->directory.probe(&earliest_key, stripe, &dir, &last_collision)) {
-          if (dir_offset(&dir) == dir_offset(&earliest_dir)) {
-            DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead complete: %" PRId64, this, first_key.slice32(1), vio.ndone);
-            doc_len = vio.ndone;
-            goto Ldone;
-          }
-        }
-        DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead writer aborted: %" PRId64, this, first_key.slice32(1), vio.ndone);
-        goto Lerror;
-      }
-      if (writer_lock_retry < read_while_writer_max_retries(policy)) {
-        DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead retrying: %" PRId64, this, first_key.slice32(1), vio.ndone);
-        ATS_PROBE6(cache_rww_reader_starve, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), vio.ndone, doc_len,
-                   writer_lock_retry);
-        VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy)); // wait for writer
-      } else {
-        DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead retries exhausted, bailing..: %" PRId64, this, first_key.slice32(1),
-             vio.ndone);
-        // Not Ldone: a client that does not know the object's size takes EOS for its end. Not Lerror either: the document is
-        // not bad, only unfinished, so its directory entry stays.
-        goto Lunfinished;
-      }
-    }
-    // fall through for truncated documents
-  Lerror: {
-    // Keep the lock on stripe->mutex, for dir_delete.
-    char tmpstring[CRYPTO_HEX_SIZE];
-    if (policy) {
-      Warning("Document %s truncated, url[%s] .. clearing", earliest_key.toHexStr(tmpstring), policy->describe().c_str());
-    } else {
-      Warning("Document %s truncated .. clearing", earliest_key.toHexStr(tmpstring));
-    }
-    stripe->directory.remove(&earliest_key, stripe, &earliest_dir);
+    f.writer_left = writer_done();
   }
+  SET_HANDLER(&CacheVC::openReadReadDone);
+  if (!this->read_fragment(key, FragmentKind::BODY)) {
+    return EVENT_CONT;
   }
-Lunfinished:
-  return calluser(VC_EVENT_ERROR);
-Ldone:
-  return calluser(VC_EVENT_EOS);
-Lcallreturn:
-  return handleEvent(AIO_EVENT_DONE, nullptr);
-LreadMain:
-  fragment++;
-  doc_pos = doc->prefix_len();
-  next_CacheKey(&key, &key);
-  SET_HANDLER(&CacheVC::openReadMain);
-  return openReadMain(event, e);
+  return openReadReadDone(FRAGMENT_EVENT_READ, nullptr);
 }
 
 int
@@ -812,14 +801,8 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       ts::Metrics::Counter::increment(cache_rsb.read_seek_fail);
       ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_seek_fail);
 
-      STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-      if (!lock.is_locked()) {
-        SET_HANDLER(&CacheVC::openReadDirDelete);
-        VC_SCHED_LOCK_RETRY();
-      }
-
-      stripe->directory.remove(&earliest_key, stripe, &earliest_dir);
-      goto Lerror;
+      stripe->fragments->remove(earliest_key, earliest_ref);
+      return calluser(VC_EVENT_ERROR);
     }
   }
   if (ntodo <= 0) {
@@ -857,153 +840,48 @@ Lread: {
     // reached the end of the document and the user still wants more
     return calluser(VC_EVENT_EOS);
   }
-  last_collision    = nullptr;
   writer_lock_retry = 0;
-  // if the state machine calls reenable on the callback from the cache,
-  // we set up a schedule_imm event. The openReadReadDone discards
-  // EVENT_IMMEDIATE events. So, we have to cancel that trigger and set
-  // a new EVENT_INTERVAL event.
-  cancel_trigger();
-  STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-  if (!lock.is_locked()) {
-    SET_HANDLER(&CacheVC::openReadMain);
-    VC_SCHED_LOCK_RETRY();
-  }
-  if (stripe->directory.probe(&key, stripe, &dir, &last_collision)) {
-    SET_HANDLER(&CacheVC::openReadReadDone);
-    int ret = do_read_call(&key);
-    if (ret == EVENT_RETURN) {
-      goto Lcallreturn;
-    }
-    return EVENT_CONT;
-  } else if (write_vc) {
-    if (writer_done()) {
-      last_collision = nullptr;
-      while (stripe->directory.probe(&earliest_key, stripe, &dir, &last_collision)) {
-        if (dir_offset(&dir) == dir_offset(&earliest_dir)) {
-          DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadMain complete: %" PRId64, this, first_key.slice32(1), vio.ndone);
-          doc_len = vio.ndone;
-          goto Leos;
-        }
-      }
-      DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadMain writer aborted: %" PRId64, this, first_key.slice32(1), vio.ndone);
-      goto Lerror;
-    }
-    DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadMain retrying: %" PRId64, this, first_key.slice32(1), vio.ndone);
-    SET_HANDLER(&CacheVC::openReadMain);
-    VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy));
-  }
-  if (is_action_tag_set("cache")) {
-    ink_release_assert(false);
-  }
-  Warning("Document %X truncated at %" PRId64 " of %" PRIu64 ", missing fragment %X", first_key.slice32(1), vio.ndone, doc_len,
-          key.slice32(1));
-  // remove the directory entry
-  stripe->directory.remove(&earliest_key, stripe, &earliest_dir);
+  return openReadNext(EVENT_NONE, nullptr);
 }
-Lerror:
-  return calluser(VC_EVENT_ERROR);
-Leos:
-  return calluser(VC_EVENT_EOS);
-Lcallreturn:
-  return handleEvent(AIO_EVENT_DONE, nullptr);
 }
 
-/*
-  This code follows CacheVC::openReadStartHead closely,
-  if you change this you might have to change that.
-*/
 int
 CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
-  int  call_result       = 0;
-  int  event_result      = 0;
-  Doc *doc               = nullptr;
-  bool is_recursive_call = false;
+  int call_result = 0;
   cancel_trigger();
-  set_io_not_in_progress();
   if (_action.cancelled) {
-    return free_CacheVC(this);
+    stripe->fragments->cancel(fragment_read);
+    return openReadClose(EVENT_NONE, nullptr);
   }
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      VC_SCHED_LOCK_RETRY();
-    }
-    if (!buf) {
-      goto Lread;
-    }
-    if (!io.ok()) {
-      goto Ldone;
-    }
-    // an object needs to be outside the aggregation window in order to be
-    // be evacuated as it is read
-    if (!stripe->dir_agg_valid(&dir)) {
-      // a directory entry which is no longer valid may have been overwritten
-      if (!stripe->dir_valid(&dir)) {
-        last_collision = nullptr;
-      }
-      goto Lread;
-    }
-    doc = reinterpret_cast<Doc *>(buf->data());
-    if (doc->magic != DOC_MAGIC || test_force_corrupt_doc) {
-      char tmpstring[CRYPTO_HEX_SIZE];
-      if (is_action_tag_set("cache")) {
-        ink_release_assert(false);
-      }
-      if (doc->magic == DOC_CORRUPT) {
-        Warning("Earliest: Doc checksum does not match for %s", key.toHexStr(tmpstring));
-      } else {
-        Warning("Earliest: Doc magic does not match for %s", key.toHexStr(tmpstring));
-      }
-      // remove the dir entry
-      stripe->directory.remove(&key, stripe, &dir);
-      // try going through the directory entries again
-      // in case the dir entry we deleted doesnt correspond
-      // to the key we are looking for. This is possible
-      // because of directory collisions
-      last_collision = nullptr;
-      goto Lread;
-    }
-    if (!(doc->key == key)) { // collision
-      goto Lread;
-    }
-    // success
-    earliest_key = key;
-    doc_pos      = doc->prefix_len();
+  if (!this->read_fragment(key, FragmentKind::EARLIEST)) {
+    return EVENT_CONT;
+  }
+  if (fragment_read.status == FragmentStatus::FOUND) {
+    earliest_ref       = this->take_fragment();
+    f.is_earliest_held = 1;
+    Doc const *doc     = reinterpret_cast<Doc *>(buf->data());
+    earliest_key       = key;
+    doc_pos            = doc->prefix_len();
     next_CacheKey(&key, &doc->key);
-    stripe->begin_read(this);
-    if (stripe->within_hit_evacuate_window(&earliest_dir) &&
+    if (fragment_read.is_expiring &&
         (!cache_config_hit_evacuate_size_limit || doc_len <= static_cast<uint64_t>(cache_config_hit_evacuate_size_limit))) {
-      DDbg(dbg_ctl_cache_hit_evac, "dir: %" PRId64 ", write: %" PRId64 ", phase: %d", dir_offset(&earliest_dir),
-           stripe->offset_to_vol_offset(stripe->directory.header->write_pos), stripe->directory.header->phase);
       f.hit_evacuate = 1;
     }
     goto Lsuccess;
-  Lread:
-    if (stripe->directory.probe(&key, stripe, &earliest_dir, &last_collision) ||
-        dir_lookaside_probe(&key, stripe, &earliest_dir, nullptr)) {
-      dir = earliest_dir;
-      if ((call_result = do_read_call(&key)) == EVENT_RETURN) {
-        if (this->handler.is<&CacheVC::openReadStartEarliest>()) {
-          is_recursive_call = true;
-          if (t_read_recursive > MAX_READ_RECURSION_DEPTH) {
-            char tmpstring[CRYPTO_HEX_SIZE];
-            Error("Too many recursive calls with %s", key.toHexStr(tmpstring));
-            goto Ldone;
-          }
-          ++t_read_recursive;
-        }
-
-        goto Lcallreturn;
-      }
-      return call_result;
+  }
+  if (fragment_read.status == FragmentStatus::ABSENT) {
+    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
+    if (!lock.is_locked()) {
+      VC_SCHED_LOCK_RETRY();
     }
     // read has detected that alternate does not exist in the cache.
     // rewrite the vector.
     if (!f.read_from_writer_called && has_alternates(frag_type)) {
       // don't want any writers while we are evacuating the vector
       if (!stripe->open_write(this, false, 1)) {
+        // Writing still works with directory entries.
+        dir = first_dir      = StripeEngine::entry_of(first_ref);
         Doc       *doc1      = reinterpret_cast<Doc *>(first_buf->data());
         bool const is_loaded = this->load_alternates(write_vector, doc1) == doc1->hlen;
         ink_assert(is_loaded && write_vector->count() > 0);
@@ -1018,13 +896,13 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
           // (cannot assert on the return value)
           stripe->directory.remove(&first_key, stripe, &first_dir);
         } else {
-          buf             = nullptr;
-          last_collision  = nullptr;
-          write_len       = 0;
-          header_len      = write_vector->marshal_length();
-          f.evac_vector   = 1;
-          f.use_first_key = 1;
-          key             = first_key;
+          buf                  = nullptr;
+          fragment_read.status = FragmentStatus::NONE;
+          write_len            = 0;
+          header_len           = write_vector->marshal_length();
+          f.evac_vector        = 1;
+          f.use_first_key      = 1;
+          key                  = first_key;
           // always use od->first_dir to overwrite a directory.
           // If an evacuation happens while a vector is being updated
           // the evacuator changes the od->first_dir to the new directory
@@ -1057,8 +935,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
         }
       }
     }
-  // open write failure - another writer, so don't modify the vector
-  Ldone:
+    // open write failure - another writer, so don't modify the vector
     if (od) {
       stripe->close_write(this);
     }
@@ -1068,14 +945,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
   _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
   return free_CacheVC(this);
 Lcallreturn:
-  event_result = handleEvent(AIO_EVENT_DONE, nullptr); // hopefully a tail call
-  // handleEvent above may free `this` on the recursive failure path, so the
-  // depth counter cannot be a CacheVC member. It is a thread-local
-  // (t_read_recursive) and remains valid after `this` is gone.
-  if (is_recursive_call) {
-    --t_read_recursive;
-  }
-  return event_result;
+  return handleEvent(AIO_EVENT_DONE, nullptr); // hopefully a tail call
 Lsuccess:
   if (write_vc) {
     ts::Metrics::Counter::increment(cache_rsb.read_busy_success);
@@ -1107,7 +977,6 @@ CacheVC::openReadVecWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */
       ink_assert(has_alternates(frag_type));
       ink_assert(!buf);
       f.evac_vector   = false;
-      last_collision  = nullptr;
       f.update        = 0;
       alternate_index = CACHE_ALT_INDEX_DEFAULT;
       f.use_first_key = 0;
@@ -1135,151 +1004,60 @@ Lrestart:
   return openReadStartHead(EVENT_IMMEDIATE, nullptr);
 }
 
-/*
-  This code follows CacheVC::openReadStartEarliest closely,
-  if you change this you might have to change that. Unlike
-  openReadStartEarliest, it releases the stripe lock before it
-  loads the header and selects the alternate.
-*/
+/** Read the head of the object and choose an alternate.
+
+    A writer is looked for before the head is, and never after. It stores the head before it leaves, so one of them is found.
+ */
 int
 CacheVC::openReadStartHead(int event, Event *e)
 {
-  intptr_t err            = ECACHE_NO_DOC;
-  Doc     *doc            = nullptr;
-  bool     in_evac_window = false;
-  bool     is_wrong_head  = false;
-#ifdef DEBUG
-  // For the cache_hit_evac debug line, which is logged after the lock is released.
-  off_t evac_write_pos = 0;
-  int   evac_phase     = 0;
-#endif
-Lagain:
+  intptr_t err = ECACHE_NO_DOC;
+  Doc     *doc = nullptr;
   cancel_trigger();
   set_io_not_in_progress();
   if (_action.cancelled) {
+    stripe->fragments->cancel(fragment_read);
     return free_CacheVC(this);
   }
-  if (!buf) {
-    // The first look, for a lookup or after the stripe was busy.
-    Dir            found;
-    Presence const presence = stripe->look_up(&key, &found);
-    if (presence == Presence::ABSENT) {
-      goto Ldone;
-    }
-    if (presence == Presence::FOUND) {
-      load_from_ram_cache_unlocked(found);
-    }
-  }
-  if (f.found_unlocked) {
-    f.found_unlocked               = 0;
-    doc                            = reinterpret_cast<Doc *>(buf->data());
-    Stripe::Position const written = stripe->published_position();
-    in_evac_window                 = stripe->within_hit_evacuate_window(&dir, stripe->start + written.block() * CACHE_BLOCK_SIZE);
-#ifdef DEBUG
-    evac_write_pos = written.block() + 1;
-    evac_phase     = written.phase();
-#endif
-    goto Lunlocked;
-  }
-  {
+  if (fragment_read.status == FragmentStatus::NONE && !f.read_from_writer_called && stripe->open_dir.may_be_open(key)) {
     STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
     if (!lock.is_locked()) {
+      f.tell_of_writer = 0;
       VC_SCHED_LOCK_RETRY();
     }
-    if (!buf) {
-      goto Lread;
-    }
-    if (!io.ok()) {
-      goto Ldone;
-    }
-    is_wrong_head = f.wrong_head;
-    f.wrong_head  = 0;
-    // an object needs to be outside the aggregation window in order to be
-    // be evacuated as it is read
-    if (!stripe->dir_agg_valid(&dir)) {
-      // a directory entry which is no longer valid may have been overwritten
-      if (!stripe->dir_valid(&dir)) {
-        last_collision = nullptr;
-      }
-      goto Lread;
-    }
-    doc = reinterpret_cast<Doc *>(buf->data());
-    if (is_wrong_head) {
-      if (doc->magic != DOC_MAGIC) {
-        // remove the dir entry
-        stripe->directory.remove(&key, stripe, &dir);
-        // try going through the directory entries again
-        // in case the dir entry we deleted doesnt correspond
-        // to the key we are looking for. This is possible
-        // because of directory collisions
-        last_collision = nullptr;
-      }
-      goto Lread;
-    }
-    // The first fragment has been read. Leaving this block releases the stripe lock. The document buffer may be shared
-    // with the RAM cache and other readers, but its header was unmarshalled under the stripe lock before the buffer
-    // was published, and nothing below writes it. The evacuation window reads the directory header, so read it now,
-    // along with the header fields the cache_hit_evac debug line logs in a debug build.
-    in_evac_window = stripe->within_hit_evacuate_window(&dir);
-#ifdef DEBUG
-    if (in_evac_window) {
-      evac_write_pos = stripe->offset_to_vol_offset(stripe->directory.header->write_pos);
-      evac_phase     = stripe->directory.header->phase;
-    }
-#endif
-    goto Lunlocked;
-
-  Lread:
-    // check for collision
-    // INKqa07684 - Cache::lookup returns CACHE_EVENT_OPEN_READ_FAILED.
-    // don't want to go through this BS of reading from a writer if
-    // its a lookup. In this case lookup will fail while the document is
-    // being written to the cache.
-    OpenDirEntry *cod = stripe->open_read(&key);
-    if (cod && !f.read_from_writer_called) {
+    if (stripe->open_read(&key)) {
+      MUTEX_RELEASE(lock);
       if (f.lookup) {
+        // A lookup fails while the document is being written.
         err = ECACHE_DOC_BUSY;
         goto Ldone;
       }
-      od = cod;
-      MUTEX_RELEASE(lock);
+      if (f.tell_of_writer) {
+        _action.continuation->handleEvent(CACHE_EVENT_OPEN_READ_RWW, nullptr);
+      }
       SET_HANDLER(&CacheVC::openReadFromWriter);
       return handleEvent(EVENT_IMMEDIATE, nullptr);
     }
-    if (stripe->directory.probe(&key, stripe, &dir, &last_collision)) {
-      first_dir = dir;
-      int ret   = do_read_call(&key);
-      if (ret == EVENT_RETURN) {
-        goto Lcallreturn;
-      }
-      return ret;
-    }
   }
-  // A probe that ran out of collisions falls out of the locked block as a miss.
-  goto Ldone;
-Lunlocked: {
-  // The document is often not in the CPU cache, so do not make others wait for the lock while it is read.
-  if (doc->magic != DOC_MAGIC) {
-    char tmpstring[CRYPTO_HEX_SIZE];
-    if (is_action_tag_set("cache")) {
-      ink_release_assert(false);
-    }
-    if (doc->magic == DOC_CORRUPT) {
-      Warning("Head: Doc checksum does not match for %s", key.toHexStr(tmpstring));
-    } else {
-      Warning("Head: Doc magic does not match for %s", key.toHexStr(tmpstring));
-    }
-    f.wrong_head = 1;
-    goto Lagain;
+  if (!this->read_fragment(key, FragmentKind::HEAD)) {
+    f.tell_of_writer = 0;
+    return EVENT_CONT;
   }
-  if (!(doc->first_key == key)) {
-    f.wrong_head = 1;
-    goto Lagain;
+  if (fragment_read.status != FragmentStatus::FOUND) {
+    // A writer can have come since that was looked for, and have removed the head.
+    if (fragment_read.status == FragmentStatus::ABSENT && !f.looked_again && !f.read_from_writer_called &&
+        stripe->open_dir.may_be_open(key)) {
+      f.looked_again       = 1;
+      fragment_read.status = FragmentStatus::NONE;
+      return openReadStartHead(event, e);
+    }
+    goto Ldone;
   }
+  first_ref = earliest_ref = this->take_fragment();
+  doc                      = reinterpret_cast<Doc *>(buf->data());
   if (f.lookup) {
     goto Lookup;
   }
-  earliest_dir = dir;
   // Alternate selection reads the cached metadata in place. It may be shared with other readers, so nothing here may
   // write it.
   CacheAlternate *alternate_tmp;
@@ -1363,18 +1141,14 @@ Lunlocked: {
     goto Learliest;
   }
 
-  if (in_evac_window &&
+  if (fragment_read.is_expiring &&
       (!cache_config_hit_evacuate_size_limit || doc_len <= static_cast<uint64_t>(cache_config_hit_evacuate_size_limit))) {
-    DDbg(dbg_ctl_cache_hit_evac, "dir: %" PRId64 ", write: %" PRId64 ", phase: %d", dir_offset(&dir), evac_write_pos, evac_phase);
     f.hit_evacuate = 1;
   }
 
   first_buf = buf;
-  // begin_read() only preserves the earliest fragment of a multi-fragment document. Those took goto Learliest above,
-  // and openReadStartEarliest calls it under the lock.
-
   goto Lsuccess;
-}
+
 Lremove:
   return fail_and_remove_head(err);
 Ldone:
@@ -1388,8 +1162,6 @@ Ldone:
     _action.call_back(CACHE_EVENT_LOOKUP_FAILED, reinterpret_cast<void *>(-err));
   }
   return free_CacheVC(this);
-Lcallreturn:
-  return handleEvent(AIO_EVENT_DONE, nullptr); // hopefully a tail call
 Lsuccess:
   SET_HANDLER(&CacheVC::openReadMain);
   return callcont(CACHE_EVENT_OPEN_READ);
@@ -1399,104 +1171,28 @@ Lookup:
   _action.call_back(CACHE_EVENT_LOOKUP, nullptr);
   return free_CacheVC(this);
 Learliest:
-  first_buf      = buf;
-  buf            = nullptr;
-  earliest_key   = key;
-  last_collision = nullptr;
+  first_buf    = buf;
+  buf          = nullptr;
+  earliest_key = key;
+  earliest_ref = FragmentRef{};
   SET_HANDLER(&CacheVC::openReadStartEarliest);
   return openReadStartEarliest(event, e);
 }
 
-/*
-   Fail the read for a bad entry openReadStartHead found after it released the
-   stripe lock, and remove the entry, as its DOC_MAGIC check does: the client
-   will fetch and store a new copy, which the bad entry, earlier in the bucket
-   chain, would hide. If the stripe is free the entry goes before the client
-   is called back, so the write the client starts for the new copy cannot
-   probe it, read its bad vector and fail. If the stripe is busy the read
-   fails first, so the miss does not wait for the lock, and
-   openReadHeadRemove removes the entry after; a write that probes before
-   then can still fail. Another reader that finds the entry meanwhile may
-   fail here too and start its own removal; whichever runs second finds the
-   entry gone. key and dir still name the bad entry, since key changes only
-   once an alternate is chosen.
+/** The client will fetch and store a new copy, which the bad head would hide.
 
-   Always returns EVENT_DONE. If the stripe is busy the VC lives on in
-   openReadHeadRemove, which returns EVENT_CONT while it waits; this returns
-   EVENT_DONE regardless, because the client has had its answer, so a caller
-   that runs this synchronously, as Cache::open_read does on a RAM cache hit,
-   must not hand the client an Action for this read.
-*/
+    So if the engine can remove that at once then it is gone before the client hears of it. If not then the miss does not wait
+    for it, and a write that the client starts before then can still fail.
+ */
 int
 CacheVC::fail_and_remove_head(intptr_t err)
 {
   ink_assert(!f.lookup);
   // The client must not be called back under the stripe lock.
   ink_assert(stripe->mutex->thread_holding != this_ethread());
-  bool removed = false;
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (lock.is_locked()) {
-      remove_head_entry();
-      removed = true;
-    }
-  }
+  stripe->fragments->remove(first_key, first_ref);
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-err));
-  if (removed) {
-    return free_CacheVC(this);
-  }
-  SET_HANDLER(&CacheVC::openReadHeadRemove);
-  openReadHeadRemove(EVENT_IMMEDIATE, nullptr);
-  return EVENT_DONE;
-}
-
-/*
-   Remove the directory entry openReadStartHead found bad. The caller holds
-   the stripe lock. The entry is removed only if it is still where the read
-   found it, so an entry evacuation moved, or a newer copy, stays.
-*/
-void
-CacheVC::remove_head_entry()
-{
-  ink_assert(stripe->mutex->thread_holding == this_ethread());
-  if (!stripe->directory.remove(&key, stripe, &dir)) {
-    Dbg(dbg_ctl_cache_read, "remove_head_entry: the entry for cachekey %X had already moved or gone", key.slice32(0));
-  }
-}
-
-/*
-   Remove the bad entry fail_and_remove_head could not remove because the
-   stripe was busy, retrying until the lock is free. fail_and_remove_head has
-   already failed the read, so this calls nobody back, and the client may be
-   gone: it touches only the stripe and this VC.
-*/
-int
-CacheVC::openReadHeadRemove(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
-{
-  cancel_trigger();
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      VC_SCHED_LOCK_RETRY();
-    }
-    remove_head_entry();
-  }
   return free_CacheVC(this);
-}
-
-/*
-   Handle a directory delete event in case of some detected corruption.
-*/
-int
-CacheVC::openReadDirDelete(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
-{
-  STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-  if (!lock.is_locked()) {
-    VC_SCHED_LOCK_RETRY();
-  }
-
-  stripe->directory.remove(&earliest_key, stripe, &earliest_dir);
-  return calluser(VC_EVENT_ERROR);
 }

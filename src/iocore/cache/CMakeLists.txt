@@ -38,6 +38,7 @@ add_library(
     RamCacheSplit.cc
     Store.cc
     Stripe.cc
+    StripeEngine.cc
     StripeSM.cc
 )
 add_library(ts::inkcache ALIAS inkcache)
@@ -107,6 +108,7 @@ if(BUILD_TESTING)
   add_cache_test(OpenReadStartHead unit_tests/test_OpenReadStartHead.cc)
   add_cache_test(StripeTryLock unit_tests/test_StripeTryLock.cc)
   add_cache_test(LockFreeRead unit_tests/test_LockFreeRead.cc)
+  add_cache_test(FragmentEngine unit_tests/test_FragmentEngine.cc)
   add_cache_test(CacheAggregateWriteBuffer unit_tests/test_AggregateWriteBuffer.cc)
   add_cache_test(RamCacheCLFUS unit_tests/test_RamCacheCLFUS.cc)
   add_cache_test(RamCacheCopy unit_tests/test_RamCacheCopy.cc)

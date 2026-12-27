@@ -590,10 +590,9 @@ private:
     return &_policies.emplace_back(request, &_params);
   }
 
-  /** A CacheVC in the state Cache::open_read leaves for a hit whose first fragment has just been read: the entry from the
-      probe, the read buffer, a completed AIO, and the Read gauges counted. */
+  /// A CacheVC in the state Cache::open_read leaves for a hit, with the Read gauges counted.
   CacheVC *
-  new_read_vc(Reader *reader, CacheKey const &key, Entry const &entry, Ptr<IOBufferData> const &data, HTTPHdr *request = nullptr)
+  new_read_vc(Reader *reader, CacheKey const &key, Entry const &entry, HTTPHdr *request = nullptr)
   {
     CacheVC *vc   = new_CacheVC(reader);
     vc->first_key = vc->key = vc->earliest_key = key;
@@ -602,15 +601,31 @@ private:
     vc->op_type                                = READ;
     vc->frag_type                              = CACHE_FRAG_TYPE_HTTP;
     vc->policy                                 = new_policy(request ? request : _request.request_get());
-    vc->dir                                    = entry.dir;
-    vc->first_dir                              = entry.dir;
-    vc->last_collision                         = entry.last_collision;
+    vc->first_ref                              = StripeEngine::ref_to(entry.dir);
     ts::Metrics::Gauge::increment(cache_rsb.status[READ].active);
     ts::Metrics::Gauge::increment(_stripe->cache_vol->vol_rsb.status[READ].active);
-    vc->buf                 = data;
-    vc->io.aiocb.aio_nbytes = DOC_BUFFER_SIZE;
-    vc->io.aio_result       = DOC_BUFFER_SIZE;
     return vc;
+  }
+
+  /** Give a CacheVC what a search for a fragment comes to, after it has read @a data for @a entry. The search goes on from
+      @a next. Returns what the CacheVC does, or EVENT_CONT if the search has to wait. */
+  int
+  deliver(CacheVC *vc, FragmentKind kind, Entry const &entry, Ptr<IOBufferData> const &data,
+          StripeEngine::Search::Next next = StripeEngine::Search::Next::CHECK)
+  {
+    StripeEngine::Search search;
+    search.dir               = entry.dir;
+    search.last_collision    = entry.last_collision;
+    search.buf               = data;
+    search.nbytes            = DOC_BUFFER_SIZE;
+    search.next              = next;
+    vc->fragment_read.key    = vc->key;
+    vc->fragment_read.kind   = kind;
+    vc->fragment_read.reader = vc;
+    if (!_stripe->stripe_engine.resume(vc->fragment_read, std::move(search))) {
+      return EVENT_CONT;
+    }
+    return vc->handleEvent(FRAGMENT_EVENT_READ, nullptr);
   }
 
   /** Deliver the completed read of the first fragment to openReadStartHead and return what it returns. request, if set,
@@ -618,9 +633,9 @@ private:
   int
   start_head(Reader *reader, CacheKey const &key, Entry const &entry, Ptr<IOBufferData> const &data, HTTPHdr *request = nullptr)
   {
-    CacheVC *vc = new_read_vc(reader, key, entry, data, request);
+    CacheVC *vc = new_read_vc(reader, key, entry, request);
     SET_CONTINUATION_HANDLER(vc, &CacheVC::openReadStartHead);
-    return vc->handleEvent(AIO_EVENT_DONE, nullptr);
+    return deliver(vc, FragmentKind::HEAD, entry, data);
   }
 
   /** Blocks for entries, spaced so that no two cases share one, starting past the aggregation and evacuation windows. */
@@ -718,10 +733,10 @@ OpenReadStartHeadTest::add_cases()
       *reader      = new_reader(_stripe);
       *success     = ts::Metrics::Counter::load(cache_rsb.status[LOOKUP].success);
       *failure     = ts::Metrics::Counter::load(cache_rsb.status[LOOKUP].failure);
-      CacheVC *vc  = new_read_vc(*reader, *key, entry, make_http_doc(*key));
+      CacheVC *vc  = new_read_vc(*reader, *key, entry);
       vc->f.lookup = 1;
       SET_CONTINUATION_HANDLER(vc, &CacheVC::openReadStartHead);
-      vc->handleEvent(AIO_EVENT_DONE, nullptr);
+      deliver(vc, FragmentKind::HEAD, entry, make_http_doc(*key));
     });
     wait_for([=] { return (*reader)->calls > 0; }, "the lookup to finish");
     then([=, this] {
@@ -767,9 +782,8 @@ OpenReadStartHeadTest::add_cases()
   }
 
   // 3. The stripe is busy when the bad entry is to be removed. fail_and_remove_head has failed the read and left the
-  // removal to openReadHeadRemove, and cases 3a and 3b start at that handler. It retries until the lock is free, removes
-  // the entry and frees the VC, and calls nobody back. With moved set the entry is moved, as evacuation would, while
-  // the removal waits, and the moved entry must survive.
+  // removal to the engine, and cases 3a and 3b start at that. It retries until the lock is free. With moved set the entry is moved,
+  // as evacuation would, while the removal waits, and the moved entry must survive.
   for (bool moved : {false, true}) {
     auto key        = std::make_shared<CacheKey>();
     auto reader     = std::make_shared<Reader *>();
@@ -778,6 +792,7 @@ OpenReadStartHeadTest::add_cases()
     auto failure    = std::make_shared<int64_t>();
     auto gauges     = std::make_shared<Gauges>();
     auto new_offset = std::make_shared<int64_t>(0);
+    auto retried_at = std::make_shared<ink_hrtime>(0);
     begin(moved ? "3b bad vector, lock busy, entry moved" : "3a bad vector, lock busy");
     then([=, this] {
       rand_CacheKey(key.get());
@@ -788,15 +803,12 @@ OpenReadStartHeadTest::add_cases()
       *holder  = std::make_unique<StripeLockHolder>(_stripe->mutex.get());
       REQUIRE((*holder)->held());
 
-      CacheVC *vc = new_read_vc(*reader, *key, *entry, make_zero_vector_doc(*key));
-      SET_CONTINUATION_HANDLER(vc, &CacheVC::openReadHeadRemove);
       int64_t const contention = ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention);
-      int const     ret        = vc->handleEvent(EVENT_IMMEDIATE, nullptr);
+      _stripe->fragments->remove(*key, StripeEngine::ref_to(entry->dir));
 
-      // The try-lock failed: the handler scheduled a retry.
-      EXPECT(ret == EVENT_CONT);
+      // The try-lock failed, so it is to be retried.
       EXPECT(ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention) == contention + 1);
-      EXPECT(vc->trigger != nullptr);
+      *retried_at = ink_get_hrtime() + HRTIME_MSECONDS(10 * cache_config_mutex_retry_delay);
 
       // The retry cannot run until this returns to the event loop, so the entry can be checked, or moved, first.
       (*holder)->release();
@@ -811,8 +823,9 @@ OpenReadStartHeadTest::add_cases()
         *new_offset = dir_offset(&to);
       }
     });
-    // free_CacheVC gives back the Read active count new_read_vc took, so the gauges coming back means the VC is done.
-    wait_for([=, this] { return read_gauges(_stripe) == *gauges; }, "the retried removal to free the VC");
+    // Nothing tells of a removal that finds the entry moved, so give that time.
+    wait_for([=, this] { return moved ? ink_get_hrtime() > *retried_at : probe_offset(_stripe, *key) == 0; },
+             "the retried removal");
     then([=, this] {
       EXPECT((*reader)->calls == 0);
       EXPECT(read_failures() == *failure);
@@ -862,7 +875,7 @@ OpenReadStartHeadTest::add_cases()
 
   // 3d. Unlike 3c, the stripe is already busy when fail_and_remove_head tries it. A test has no hook between
   // openReadStartHead's unlock and that try-lock, so it calls fail_and_remove_head directly. The read fails at once rather than
-  // wait for the lock, returns EVENT_DONE for the reason 3c gives, and leaves the removal to openReadHeadRemove's retry.
+  // wait for the lock, returns EVENT_DONE for the reason 3c gives, and leaves the removal to the engine's retry.
   {
     auto key     = std::make_shared<CacheKey>();
     auto reader  = std::make_shared<Reader *>();
@@ -880,7 +893,7 @@ OpenReadStartHeadTest::add_cases()
       *holder  = std::make_unique<StripeLockHolder>(_stripe->mutex.get());
       REQUIRE((*holder)->held());
 
-      CacheVC      *vc         = new_read_vc(*reader, *key, *entry, make_zero_vector_doc(*key));
+      CacheVC      *vc         = new_read_vc(*reader, *key, *entry);
       int64_t const contention = ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention);
       int const     ret        = vc->fail_and_remove_head(ECACHE_BAD_META_DATA);
 
@@ -889,14 +902,14 @@ OpenReadStartHeadTest::add_cases()
       EXPECT((*reader)->result == -ECACHE_BAD_META_DATA);
       EXPECT(read_failures() == *failure + 1);
       EXPECT(ret == EVENT_DONE);
-      // Only openReadHeadRemove's scheduled retry counts contention; fail_and_remove_head's failed try does not.
       EXPECT(ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention) == contention + 1);
       (*holder)->release();
       EXPECT(probe_offset(_stripe, *key) == dir_offset(&entry->dir));
     });
-    wait_for([=, this] { return read_gauges(_stripe) == *gauges; }, "the retried removal to free the VC");
+    wait_for([=, this] { return probe_offset(_stripe, *key) == 0; }, "the retried removal");
     then([=, this] {
       EXPECT((*reader)->calls == 1);
+      EXPECT(read_gauges(_stripe) == *gauges);
       EXPECT(probe_offset(_stripe, *key) == 0);
       holder->reset();
     });
@@ -1357,17 +1370,16 @@ OpenReadStartHeadTest::add_cases()
       *entry  = insert_entry(_stripe, earliest, next_block());
       *reader = new_reader(_stripe);
 
-      CacheVC *vc = new_read_vc(*reader, *key, *entry, new_doc_buffer());
+      CacheVC *vc = new_read_vc(*reader, *key, *entry);
       rand_CacheKey(&vc->key);
       vc->earliest_key      = earliest;
-      vc->earliest_dir      = entry->dir;
-      vc->last_collision    = nullptr;
+      vc->earliest_ref      = StripeEngine::ref_to(entry->dir);
       vc->write_vc          = *write;
       vc->writer_lock_retry = cache_config_read_while_writer_max_retries;
       vc->vio.cont          = *reader;
       (*reader)->on_call    = [vc] { vc->do_io_close(EINVAL); };
       SET_CONTINUATION_HANDLER(vc, &CacheVC::openReadReadDone);
-      vc->handleEvent(AIO_EVENT_DONE, nullptr);
+      deliver(vc, FragmentKind::BODY, {entry->dir, nullptr}, new_doc_buffer());
       EXPECT(probe_offset(_stripe, earliest) == dir_offset(&entry->dir));
     });
     wait_for([=] { return (*reader)->calls > 0; }, "the read to give up");
@@ -1421,8 +1433,8 @@ OpenReadStartHeadTest::add_cases()
   }
 
   // 13. The first document read for the key is corrupt, or for another key. That is found without the stripe lock, so the
-  // handler takes it again to remove a corrupt entry and to look for the next entry. A test has no hook between the two
-  // holds, so for a busy stripe it starts at the second, with wrong_head set as the first leaves it.
+  // engine takes it again to remove a corrupt entry and to look for the next entry. A test has no hook between the two
+  // holds, so for a busy stripe it starts at the second.
   enum class Head { CORRUPT, FOREIGN };
   enum class Next { NONE, IN_RAM }; ///< Whether the key has another entry, whose document is the right one.
   enum class Stripe { FREE, BUSY, BUSY_ENTRY_REPLACED };
@@ -1490,21 +1502,21 @@ OpenReadStartHeadTest::add_cases()
       if (c.head == Head::CORRUPT) {
         reinterpret_cast<Doc *>(data->data())->magic = DOC_CORRUPT;
       }
-      CacheVC *vc  = new_read_vc(*reader, *key, *first, data);
+      CacheVC *vc  = new_read_vc(*reader, *key, *first);
       vc->f.lookup = c.is_lookup;
       SET_CONTINUATION_HANDLER(vc, &CacheVC::openReadStartHead);
       if (c.stripe == Stripe::FREE) {
-        vc->handleEvent(AIO_EVENT_DONE, nullptr);
+        deliver(vc, FragmentKind::HEAD, *first, data);
         return;
       }
 
-      vc->f.wrong_head = 1;
+      using enum StripeEngine::Search::Next;
       StripeLockHolder holder(_stripe->mutex.get());
       REQUIRE(holder.held());
-      int const ret = vc->handleEvent(AIO_EVENT_DONE, nullptr);
+      int const ret = deliver(vc, FragmentKind::HEAD, *first, data, c.head == Head::CORRUPT ? CORRUPT : FIND);
       EXPECT(ret == EVENT_CONT);
       EXPECT((*reader)->calls == 0);
-      EXPECT(vc->trigger != nullptr);
+      EXPECT(vc->fragment_read.is_waiting());
       holder.release();
       if (c.stripe == Stripe::BUSY_ENTRY_REPLACED) {
         SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());

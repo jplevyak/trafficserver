@@ -141,22 +141,22 @@ struct CacheVC : public CacheVConnection {
   int  handleReadDone(int event, void *data);
   int  handleRead(int event, Event *e);
   bool load_from_ram_cache();
-  /** Load the first document from the RAM cache without the stripe lock.
+  /** Ask for a fragment, unless that was done already.
 
-      @param[in] found What StripeSM::look_up() found for @c key.
-      @return Whether it was there. If so then this is as it would be after a read, for openReadStartHead. If not then nothing
-      has changed.
+      @return @c true if there is an answer. If not then this will be called with @c FRAGMENT_EVENT_READ.
    */
-  bool load_from_ram_cache_unlocked(Dir const &found);
-  bool load_from_last_open_read_call();
-  bool load_from_aggregation_buffer();
-  int  do_read_call(CacheKey *akey);
-  int  handleWrite(int event, Event *e);
-  int  handleWriteLock(int event, Event *e);
-  int  do_write_call();
-  int  do_write_lock();
-  int  do_write_lock_call();
-  int  do_sync(uint32_t target_write_serial);
+  bool read_fragment(CacheKey const &fragment_key, FragmentKind kind);
+  /// Take the fragment that was found, so that the next can be asked for. Returns what names it.
+  FragmentRef take_fragment();
+  bool        load_from_last_open_read_call();
+  bool        load_from_aggregation_buffer();
+  int         do_read_call(CacheKey *akey);
+  int         handleWrite(int event, Event *e);
+  int         handleWriteLock(int event, Event *e);
+  int         do_write_call();
+  int         do_write_lock();
+  int         do_write_lock_call();
+  int         do_sync(uint32_t target_write_serial);
 
   int openReadClose(int event, Event *e);
   int openReadReadDone(int event, Event *e);
@@ -169,16 +169,12 @@ struct CacheVC : public CacheVConnection {
   int openReadFromWriterFailure(int event, Event *);
   int openReadChooseWriter(int event, Event *e, WriterCandidates &candidates);
   int openReadSelectWriter(WriterCandidates &candidates);
-  int openReadDirDelete(int event, Event *e);
-  int openReadHeadRemove(int event, Event *e);
+  int openReadCheckWriter(int event, Event *e);
+  int openReadNext(int event, Event *e);
 
-  // For a bad entry openReadStartHead finds once it has released the stripe lock; key and dir must still name it.
-  // fail_and_remove_head fails the read with -err and removes the entry, before the callback if the stripe is free,
-  // else by openReadHeadRemove's retry. Not for a lookup. The caller must not hold the stripe lock. It consumes this VC
-  // and always returns EVENT_DONE, so tail-call it.
+  /** Fail the read with -err and remove the head, which is bad. Not for a lookup. This consumes the VC and always returns
+      EVENT_DONE, so tail-call it. */
   int fail_and_remove_head(intptr_t err);
-  // Removes the entry key and dir name if it is still there. The caller holds the stripe lock.
-  void remove_head_entry();
 
   int openWriteCloseDir(int event, Event *e);
   int openWriteCloseHeadDone(int event, Event *e);
@@ -280,6 +276,9 @@ struct CacheVC : public CacheVConnection {
   // a freelist, so a recycled CacheVC starts with these values too.
   // Give every new member in this region a default member initializer.
   VIO                   vio;
+  FragmentRead          fragment_read;
+  FragmentRef           first_ref;    ///< The head that is being read.
+  FragmentRef           earliest_ref; ///< The first fragment of the body that is being read.
   CacheFragType         frag_type      = CACHE_FRAG_TYPE_NONE;
   CacheAlternateVector *write_vector   = nullptr;
   CacheReadPolicy      *policy         = nullptr; // how to read, or nullptr to take the first alternate
@@ -337,8 +336,10 @@ struct CacheVC : public CacheVConnection {
       unsigned int hit_evacuate            : 1;
       unsigned int compressed_in_ram       : 1; // compressed state in ram cache
       unsigned int allow_empty_doc         : 1; // used for cache empty document
-      unsigned int found_unlocked          : 1; // buf and dir are from load_from_ram_cache_unlocked
-      unsigned int wrong_head              : 1; // the document in buf is corrupt or for another key, so look for the next
+      unsigned int tell_of_writer          : 1; // send CACHE_EVENT_OPEN_READ_RWW if the object has a writer
+      unsigned int looked_again            : 1; // for a writer, once the object was found to be absent
+      unsigned int writer_left             : 1; // write_vc was done before fragment_read was asked for
+      unsigned int is_earliest_held        : 1; // earliest_ref is held
     } f;
   };
   // BTF optimization used to skip reading stuff in cache partition that doesn't contain any

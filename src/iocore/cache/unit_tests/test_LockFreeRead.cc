@@ -93,11 +93,22 @@ key_for(TestStripe const &stripe, uint32_t bucket, uint32_t tag, uint32_t writer
   return key;
 }
 
+/// Looks for an object as a reader does: for a writer before and after the directory entry.
+Presence
+look_up(StripeSM const &stripe, CacheKey const &key, Dir *found)
+{
+  if (stripe.open_dir.may_be_open(key)) {
+    return Presence::UNKNOWN;
+  }
+  Presence const presence = stripe.find_entry(&key, found);
+  return presence == Presence::ABSENT && stripe.open_dir.may_be_open(key) ? Presence::UNKNOWN : presence;
+}
+
 bool
 is_absent(StripeSM const &stripe, CacheKey const &key)
 {
   Dir found;
-  return stripe.look_up(&key, &found) == Presence::ABSENT;
+  return look_up(stripe, key, &found) == Presence::ABSENT;
 }
 
 /// Something that can have an object open for writing.
@@ -375,7 +386,7 @@ TEST_CASE("An object is found if its entry is certainly valid")
   sm.directory.insert(&key, &sm, &entry);
 
   Dir found;
-  REQUIRE(sm.look_up(&key, &found) == test.presence);
+  REQUIRE(look_up(sm, key, &found) == test.presence);
   if (test.presence == Presence::FOUND) {
     CHECK(sm.dir_agg_valid(&found));
     CHECK(dir_offset(&found) == test.block + 1);
@@ -384,9 +395,9 @@ TEST_CASE("An object is found if its entry is certainly valid")
 
     Writer writer{sm, key};
     writer.open();
-    CHECK(sm.look_up(&key, &found) == Presence::UNKNOWN);
+    CHECK(look_up(sm, key, &found) == Presence::UNKNOWN);
     writer.close();
-    CHECK(sm.look_up(&key, &found) == Presence::FOUND);
+    CHECK(look_up(sm, key, &found) == Presence::FOUND);
   }
 }
 
@@ -426,7 +437,7 @@ TEST_CASE("What is found was there during the call")
       while (!is_done.load(std::memory_order_relaxed)) {
         Dir            entry;
         int64_t const  first    = done.load(std::memory_order_acquire);
-        Presence const presence = sm.look_up(&key, &entry);
+        Presence const presence = look_up(sm, key, &entry);
         // Not to be loaded before what look_up() reads.
         std::atomic_thread_fence(std::memory_order_acquire);
         int64_t const last = begun.load(std::memory_order_acquire);

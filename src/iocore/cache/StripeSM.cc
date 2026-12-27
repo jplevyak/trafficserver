@@ -123,30 +123,6 @@ StripeSM::StripeSM(CacheDisk *disk, off_t blocks, off_t dir_skip, int avg_obj_si
   SET_HANDLER(&StripeSM::aggWrite);
 }
 
-int
-StripeSM::begin_read(CacheVC *cont) const
-{
-  ink_assert(cont->mutex->thread_holding == this_ethread());
-  ink_assert(mutex->thread_holding == this_ethread());
-  // no need for evacuation as the entire document is already in memory
-  if (cont->f.single_fragment) {
-    return 0;
-  }
-  return this->_preserved_dirs.acquire(cont->earliest_dir, cont->earliest_key);
-}
-
-int
-StripeSM::close_read(CacheVC *cont) const
-{
-  EThread *t = cont->mutex->thread_holding;
-  ink_assert(t == this_ethread());
-  ink_assert(t == mutex->thread_holding);
-  if (!dir_is_empty(&cont->earliest_dir)) {
-    this->_preserved_dirs.release(cont->earliest_dir);
-  }
-  return 1;
-}
-
 /**
   Clear Dir directly. This is mainly used by unit tests. The clear_dir_aio() is the suitable function in most cases.
  */

@@ -430,53 +430,17 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
   }
   ink_assert(caches[type] == this);
 
-  StripeSM      *stripe = key_to_stripe(key, hostname);
-  Dir            found;
-  Presence const presence = stripe->look_up(key, &found);
-  if (presence == Presence::ABSENT) {
+  StripeSM *stripe = key_to_stripe(key, hostname);
+  // An object that is absent needs no CacheVC.
+  FragmentRead fragment_read;
+  fragment_read.key = *key;
+  if (!stripe->open_dir.may_be_open(*key) && stripe->fragments->try_read(fragment_read) &&
+      fragment_read.status == FragmentStatus::ABSENT && !stripe->open_dir.may_be_open(*key)) {
     return fail_open_read(cont, stripe);
   }
-
-  CacheVC *c = new_read_vc(cont, key, type, stripe);
-  if (presence == Presence::FOUND && c->load_from_ram_cache_unlocked(found)) {
-    goto Lcallreturn;
-  }
-  {
-    STRIPE_TRY_LOCK(lock, stripe, cont->mutex->thread_holding);
-    if (!lock.is_locked()) {
-      count_stripe_lock_contention(stripe);
-      CONT_SCHED_LOCK_RETRY(c);
-      return &c->_action;
-    }
-    if ((c->od = stripe->open_read(key))) {
-      goto Lwriter;
-    }
-    if (!stripe->directory.probe(key, stripe, &c->dir, &c->last_collision)) {
-      goto Lmiss;
-    }
-    switch (c->do_read_call(&c->key)) {
-    case EVENT_DONE:
-      return ACTION_RESULT_DONE;
-    case EVENT_RETURN:
-      goto Lcallreturn;
-    default:
-      return &c->_action;
-    }
-  }
-Lmiss:
-  free_CacheVC(c);
-  return fail_open_read(cont, stripe);
-Lwriter:
-  SET_CONTINUATION_HANDLER(c, &CacheVC::openReadFromWriter);
-  if (c->handleEvent(EVENT_IMMEDIATE, nullptr) == EVENT_DONE) {
-    return ACTION_RESULT_DONE;
-  }
-  return &c->_action;
-Lcallreturn:
-  if (c->handleEvent(AIO_EVENT_DONE, nullptr) == EVENT_DONE) {
-    return ACTION_RESULT_DONE;
-  }
-  return &c->_action;
+  CacheVC *c       = new_read_vc(cont, key, type, stripe);
+  c->fragment_read = std::move(fragment_read);
+  return c->handleEvent(EVENT_INTERVAL, nullptr) == EVENT_DONE ? ACTION_RESULT_DONE : &c->_action;
 }
 
 // main entry point for writing of documents without alternates
@@ -623,66 +587,19 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheReadPolicy *polic
   }
   ink_assert(caches[type] == this);
 
-  StripeSM      *stripe = key_to_stripe(key, hostname, volume_host_rec);
-  Dir            found;
-  Presence const presence = stripe->look_up(key, &found);
-  if (presence == Presence::ABSENT) {
+  StripeSM *stripe = key_to_stripe(key, hostname, volume_host_rec);
+  // An object that is absent needs no CacheVC.
+  FragmentRead fragment_read;
+  fragment_read.key = *key;
+  if (!stripe->open_dir.may_be_open(*key) && stripe->fragments->try_read(fragment_read) &&
+      fragment_read.status == FragmentStatus::ABSENT && !stripe->open_dir.may_be_open(*key)) {
     return fail_open_read(cont, stripe);
   }
-
-  bool     handed_off = false;
   CacheVC *c          = new_read_vc(cont, key, type, stripe);
+  c->fragment_read    = std::move(fragment_read);
   c->policy           = policy;
-  if (presence == Presence::FOUND && c->load_from_ram_cache_unlocked(found)) {
-    goto Lcallreturn;
-  }
-  {
-    STRIPE_TRY_LOCK(lock, stripe, cont->mutex->thread_holding);
-    if (!lock.is_locked()) {
-      count_stripe_lock_contention(stripe);
-      CONT_SCHED_LOCK_RETRY(c);
-      return &c->_action;
-    }
-    if ((c->od = stripe->open_read(key))) {
-      goto Lwriter;
-    }
-    if (!stripe->directory.probe(key, stripe, &c->dir, &c->last_collision)) {
-      goto Lmiss;
-    }
-    // hit
-    c->first_dir = c->dir;
-    switch (c->do_read_call(&c->key)) {
-    case EVENT_DONE:
-      return ACTION_RESULT_DONE;
-    case EVENT_RETURN:
-      // Served from memory: the next handler locks the stripe straight away, so pass it this hold rather than
-      // letting another thread take the stripe in between.
-      handed_off = lock.hand_off();
-      goto Lcallreturn;
-    default:
-      return &c->_action;
-    }
-  }
-Lmiss:
-  free_CacheVC(c);
-  return fail_open_read(cont, stripe);
-Lwriter:
-  cont->handleEvent(CACHE_EVENT_OPEN_READ_RWW, nullptr);
-  SET_CONTINUATION_HANDLER(c, &CacheVC::openReadFromWriter);
-  if (c->handleEvent(EVENT_IMMEDIATE, nullptr) == EVENT_DONE) {
-    return ACTION_RESULT_DONE;
-  }
-  return &c->_action;
-Lcallreturn: {
-  int ret = c->handleEvent(AIO_EVENT_DONE, nullptr);
-  if (handed_off) {
-    Mutex_release_unadopted(stripe->mutex.get(), this_ethread());
-  }
-  if (ret == EVENT_DONE) {
-    return ACTION_RESULT_DONE;
-  }
-  return &c->_action;
-}
+  c->f.tell_of_writer = 1;
+  return c->handleEvent(EVENT_INTERVAL, nullptr) == EVENT_DONE ? ACTION_RESULT_DONE : &c->_action;
 }
 
 // main entry point for writing of documents with alternates

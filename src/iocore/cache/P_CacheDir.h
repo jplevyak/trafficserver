@@ -146,7 +146,7 @@ struct Dir {
 
 /** Store a word of a directory entry.
 
-    StripeSM::look_up() reads the entries of a stripe without its lock, so every store to one must be atomic. The release
+    StripeSM::find_entry() reads the entries of a stripe without its lock, so every store to one must be atomic. The release
     pairs with the acquire of dir_load_word(): a reader that sees the new value also sees that the segment is being changed.
  */
 inline void

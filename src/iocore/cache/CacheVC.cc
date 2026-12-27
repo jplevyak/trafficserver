@@ -264,7 +264,7 @@ CacheVC::reenable_re(VIO *avio)
   ink_assert(avio->mutex->thread_holding);
 #endif
   if (!trigger) {
-    if (!is_io_in_progress() && !recursive) {
+    if (!is_io_in_progress() && !fragment_read.is_waiting() && !recursive) {
       handleEvent(EVENT_NONE);
     } else {
       trigger = avio->mutex->thread_holding->schedule_imm_local(this);
@@ -354,6 +354,108 @@ sum_of(Doc *doc)
   return checksum;
 }
 
+bool
+decode_ram_copy(Doc *doc, Ptr<IOBufferData> &buf)
+{
+  return (!cache_config_enable_checksum || doc->checksum == DOC_NO_CHECKSUM || sum_of(doc) == doc->checksum) &&
+         CacheVC::unmarshal_alternates(doc, buf);
+}
+
+void
+digest_fragment(StripeSM *stripe, Dir const &dir, CacheKey const &key, size_t nbytes, Ptr<IOBufferData> &buf, uint64_t object_size,
+                bool is_from_memory, bool is_for_client)
+{
+  Doc *doc = reinterpret_cast<Doc *>(buf->data());
+  ink_assert(stripe->mutex->nthread_holding < 1000);
+  ink_assert(doc->magic == DOC_MAGIC);
+
+  if (ts::VersionNumber(doc->v_major, doc->v_minor) > CACHE_DB_VERSION) {
+    // future version, count as corrupted
+    doc->magic = DOC_CORRUPT;
+    Dbg(dbg_ctl_cache_bc, "Object is future version %d:%d - disk %s - doc id = %" PRIx64 ":%" PRIx64 "", doc->v_major, doc->v_minor,
+        stripe->hash_text.get(), key.slice64(0), key.slice64(1));
+    return;
+  }
+
+  // Everything below trusts len and hlen, and STORE_COLLISION lets a doc that is not ours get this far.
+  if (doc->magic == DOC_MAGIC && (doc->len < sizeof(Doc) || doc->len > nbytes || doc->hlen > doc->len - sizeof(Doc))) {
+    // Callers check the key before trusting len, so a doc that is not ours stays a collision and they keep probing.
+    // Marking it corrupt would fail a read whose own fragment may be further down the chain.
+    if (doc->first_key == key || doc->key == key) {
+      Warning("Doc length %u (hlen %u) does not fit the %zu bytes read - disk %s offset %" PRIu64, doc->len, doc->hlen, nbytes,
+              stripe->hash_text.get(), static_cast<uint64_t>(stripe->vol_offset(&dir)));
+      doc->magic = DOC_CORRUPT;
+    }
+    return;
+  }
+
+  if (dbg_ctl_cache_read.on()) {
+    char xt[CRYPTO_HEX_SIZE];
+    Dbg(dbg_ctl_cache_read,
+        "Read complete on fragment %s. Length: data payload=%d this fragment=%d total doc=%" PRId64 " prefix=%d",
+        doc->key.toHexStr(xt), doc->data_len(), doc->len, doc->total_len, doc->prefix_len());
+  }
+
+  // put into ram cache?
+  if (((doc->first_key == key) || (doc->key == key) || STORE_COLLISION) && doc->magic == DOC_MAGIC) {
+    int okay = 1;
+    if (cache_config_enable_checksum && doc->checksum != DOC_NO_CHECKSUM) {
+      // verify that the checksum matches
+      uint32_t checksum = sum_of(doc);
+      ink_assert(checksum == doc->checksum);
+      if (checksum != doc->checksum) {
+        Note("cache: checksum error for [%" PRIu64 " %" PRIu64 "] len %d, hlen %d, disk %s, offset %" PRIu64 " size %zu",
+             doc->first_key.b[0], doc->first_key.b[1], doc->len, doc->hlen, stripe->disk->path,
+             static_cast<uint64_t>(stripe->vol_offset(&dir)), nbytes);
+        doc->magic = DOC_CORRUPT;
+        okay       = 0;
+      }
+    }
+    bool copy_hdr = false;
+    copy_hdr      = cache_config_ram_cache_compress && !is_from_memory && has_alternates(doc->doc_type) && doc->hlen;
+    // If the doc has alternates we need to unmarshal the headers before putting in the ram cache
+    // unless it could be compressed
+    if (!copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
+      okay = CacheVC::unmarshal_alternates(doc, buf);
+    }
+    // Put the request in the ram cache only if its a open_read or lookup
+    if (is_for_client && okay) {
+      bool cutoff_check;
+      // Determine effective cutoff: use per-volume override if set, otherwise use global
+      int64_t effective_cutoff =
+        (stripe->cache_vol->ram_cache_cutoff > 0) ? stripe->cache_vol->ram_cache_cutoff : cache_config_ram_cache_cutoff;
+      // cutoff_check :
+      // object_size == 0 for the first fragment (it is set from the vector)
+      //                The decision on the first fragment is based on
+      //                doc->total_len
+      // After that, the decision is based of object_size (object_size != 0)
+      // (effective_cutoff == 0) : no cutoffs
+      cutoff_check = ((!object_size && static_cast<int64_t>(doc->total_len) < effective_cutoff) ||
+                      (object_size && static_cast<int64_t>(object_size) < effective_cutoff) || !effective_cutoff);
+      if (cutoff_check && !is_from_memory) {
+        uint64_t o       = dir_offset(&dir);
+        CacheKey ram_key = key;
+        stripe->ram_cache->put(&ram_key, buf.get(), doc->len, copy_hdr, o);
+      }
+      if (!object_size) {
+        // keep a pointer to it. In case the state machine decides to
+        // update this document, we don't have to read it back in memory
+        // again
+        stripe->first_fragment_key    = key;
+        stripe->first_fragment_offset = dir_offset(&dir);
+        stripe->first_fragment_data   = buf;
+      }
+    }
+    // If it could be compressed, unmarshal after
+    if (copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
+      okay = CacheVC::unmarshal_alternates(doc, buf);
+    }
+    if (!okay) {
+      doc->magic = DOC_CORRUPT;
+    }
+  }
+}
+
 // [amc] I think this is where all disk reads from cache funnel through here.
 int
 CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
@@ -361,7 +463,6 @@ CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
   cancel_trigger();
   ink_assert(this_ethread() == mutex->thread_holding);
 
-  Doc *doc = nullptr;
   if (event == AIO_EVENT_DONE) {
     set_io_not_in_progress();
   } else if (is_io_in_progress()) {
@@ -387,95 +488,7 @@ CacheVC::handleReadDone(int event, void * /* data ATS_UNUSED */)
       goto Ldone;
     }
 
-    doc = reinterpret_cast<Doc *>(buf->data());
-    ink_assert(stripe->mutex->nthread_holding < 1000);
-    ink_assert(doc->magic == DOC_MAGIC);
-
-    if (ts::VersionNumber(doc->v_major, doc->v_minor) > CACHE_DB_VERSION) {
-      // future version, count as corrupted
-      doc->magic = DOC_CORRUPT;
-      Dbg(dbg_ctl_cache_bc, "Object is future version %d:%d - disk %s - doc id = %" PRIx64 ":%" PRIx64 "", doc->v_major,
-          doc->v_minor, stripe->hash_text.get(), read_key->slice64(0), read_key->slice64(1));
-      goto Ldone;
-    }
-
-    // Everything below trusts len and hlen, and STORE_COLLISION lets a doc that is not ours get this far.
-    if (doc->magic == DOC_MAGIC &&
-        (doc->len < sizeof(Doc) || doc->len > io.aiocb.aio_nbytes || doc->hlen > doc->len - sizeof(Doc))) {
-      // Callers check the key before trusting len, so a doc that is not ours stays a collision and they keep probing.
-      // Marking it corrupt would fail a read whose own fragment may be further down the chain.
-      if (doc->first_key == *read_key || doc->key == *read_key) {
-        Warning("Doc length %u (hlen %u) does not fit the %zu bytes read - disk %s offset %" PRIu64, doc->len, doc->hlen,
-                static_cast<size_t>(io.aiocb.aio_nbytes), stripe->hash_text.get(), static_cast<uint64_t>(stripe->vol_offset(&dir)));
-        doc->magic = DOC_CORRUPT;
-      }
-      goto Ldone;
-    }
-
-    if (dbg_ctl_cache_read.on()) {
-      char xt[CRYPTO_HEX_SIZE];
-      Dbg(dbg_ctl_cache_read,
-          "Read complete on fragment %s. Length: data payload=%d this fragment=%d total doc=%" PRId64 " prefix=%d",
-          doc->key.toHexStr(xt), doc->data_len(), doc->len, doc->total_len, doc->prefix_len());
-    }
-
-    // put into ram cache?
-    if (io.ok() && ((doc->first_key == *read_key) || (doc->key == *read_key) || STORE_COLLISION) && doc->magic == DOC_MAGIC) {
-      int okay = 1;
-      if (cache_config_enable_checksum && doc->checksum != DOC_NO_CHECKSUM) {
-        // verify that the checksum matches
-        uint32_t checksum = sum_of(doc);
-        ink_assert(checksum == doc->checksum);
-        if (checksum != doc->checksum) {
-          Note("cache: checksum error for [%" PRIu64 " %" PRIu64 "] len %d, hlen %d, disk %s, offset %" PRIu64 " size %zu",
-               doc->first_key.b[0], doc->first_key.b[1], doc->len, doc->hlen, stripe->disk->path, (uint64_t)io.aiocb.aio_offset,
-               (size_t)io.aiocb.aio_nbytes);
-          doc->magic = DOC_CORRUPT;
-          okay       = 0;
-        }
-      }
-      bool copy_hdr = false;
-      copy_hdr      = cache_config_ram_cache_compress && !f.doc_from_ram_cache && has_alternates(doc->doc_type) && doc->hlen;
-      // If the doc has alternates we need to unmarshal the headers before putting in the ram cache
-      // unless it could be compressed
-      if (!copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
-        okay = CacheVC::unmarshal_alternates(doc, buf);
-      }
-      // Put the request in the ram cache only if its a open_read or lookup
-      if (vio.op == VIO::READ && okay) {
-        bool cutoff_check;
-        // Determine effective cutoff: use per-volume override if set, otherwise use global
-        int64_t effective_cutoff =
-          (stripe->cache_vol->ram_cache_cutoff > 0) ? stripe->cache_vol->ram_cache_cutoff : cache_config_ram_cache_cutoff;
-        // cutoff_check :
-        // doc_len == 0 for the first fragment (it is set from the vector)
-        //                The decision on the first fragment is based on
-        //                doc->total_len
-        // After that, the decision is based of doc_len (doc_len != 0)
-        // (effective_cutoff == 0) : no cutoffs
-        cutoff_check = ((!doc_len && static_cast<int64_t>(doc->total_len) < effective_cutoff) ||
-                        (doc_len && static_cast<int64_t>(doc_len) < effective_cutoff) || !effective_cutoff);
-        if (cutoff_check && !f.doc_from_ram_cache) {
-          uint64_t o = dir_offset(&dir);
-          stripe->ram_cache->put(read_key, buf.get(), doc->len, copy_hdr, o);
-        }
-        if (!doc_len) {
-          // keep a pointer to it. In case the state machine decides to
-          // update this document, we don't have to read it back in memory
-          // again
-          stripe->first_fragment_key    = *read_key;
-          stripe->first_fragment_offset = dir_offset(&dir);
-          stripe->first_fragment_data   = buf;
-        }
-      } // end VIO::READ check
-      // If it could be compressed, unmarshal after
-      if (copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
-        okay = CacheVC::unmarshal_alternates(doc, buf);
-      }
-      if (!okay) {
-        doc->magic = DOC_CORRUPT;
-      }
-    } // end io.ok() check
+    digest_fragment(stripe, dir, *read_key, io.aiocb.aio_nbytes, buf, doc_len, f.doc_from_ram_cache, vio.op == VIO::READ);
   }
 Ldone:
   POP_HANDLER;
@@ -561,33 +574,6 @@ CacheVC::load_from_ram_cache()
   int     ram_hit_state = this->stripe->ram_cache->get(read_key, &this->buf, static_cast<uint64_t>(o));
   f.compressed_in_ram   = (ram_hit_state > RAM_HIT_COMPRESS_NONE) ? 1 : 0;
   return ram_hit_state >= RAM_HIT_COMPRESS_NONE;
-}
-
-bool
-CacheVC::load_from_ram_cache_unlocked(Dir const &found)
-{
-  int const state = stripe->ram_cache->get(&key, &buf, static_cast<uint64_t>(dir_offset(&found)), true);
-  if (state < RAM_HIT_COMPRESS_NONE) {
-    return false;
-  }
-  dir = first_dir      = found;
-  doc_pos              = 0;
-  read_key             = &key;
-  io.aiocb.aio_nbytes  = dir_approx_size(&dir);
-  io.aio_result        = io.aiocb.aio_nbytes;
-  f.doc_from_ram_cache = true;
-  f.compressed_in_ram  = state > RAM_HIT_COMPRESS_NONE;
-  f.found_unlocked     = true;
-
-  // With compression the RAM cache keeps the headers as they are on disk, and this has its own copy of them to decode.
-  Doc *doc = reinterpret_cast<Doc *>(buf->data());
-  if (cache_config_ram_cache_compress && has_alternates(doc->doc_type) && doc->hlen) {
-    if ((cache_config_enable_checksum && doc->checksum != DOC_NO_CHECKSUM && sum_of(doc) != doc->checksum) ||
-        !unmarshal_alternates(doc, buf)) {
-      doc->magic = DOC_CORRUPT;
-    }
-  }
-  return true;
 }
 
 bool
