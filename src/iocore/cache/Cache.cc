@@ -691,7 +691,15 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite c
       if (c->od->has_multiple_writers()) {
         goto Lmiss;
       }
-      if (!c->stripe->directory.probe(key, c->stripe, &c->dir, &c->last_collision)) {
+      SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteStartDone);
+      // Until openWriteStartDone has loaded the vector, as others can join once the lock is released.
+      c->od->reading_vec = true;
+      if (!c->read_fragment(*key, FragmentKind::HEAD)) {
+        return &c->_action;
+      }
+      if (c->fragment_read.status == FragmentStatus::ABSENT) {
+        c->fragment_read.status = FragmentStatus::NONE;
+        c->od->reading_vec      = false;
         if (c->f.update) {
           // fail update because vector has been GC'd
           // This situation can also arise in openWriteStartDone
@@ -700,19 +708,9 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite c
         }
         // document doesn't exist, begin write
         goto Lmiss;
-      } else {
-        c->od->reading_vec = true;
-        // document exists, read vector
-        SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteStartDone);
-        switch (c->do_read_call(&c->first_key)) {
-        case EVENT_DONE:
-          return ACTION_RESULT_DONE;
-        case EVENT_RETURN:
-          goto Lcallreturn;
-        default:
-          return &c->_action;
-        }
       }
+      // document exists, use its vector
+      goto Lcallreturn;
     }
     // missed lock
     SET_CONTINUATION_HANDLER(c, &CacheVC::openWriteStartDone);
@@ -738,7 +736,7 @@ Lfailure:
   return ACTION_RESULT_DONE;
 
 Lcallreturn:
-  if (c->handleEvent(AIO_EVENT_DONE, nullptr) == EVENT_DONE) {
+  if (c->handleEvent(FRAGMENT_EVENT_READ, nullptr) == EVENT_DONE) {
     return ACTION_RESULT_DONE;
   }
   return &c->_action;

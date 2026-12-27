@@ -35,7 +35,7 @@
 #define AGG_SIZE       (4 * 1024 * 1024) // 4MB
 #define AGG_HIGH_WATER (AGG_SIZE / 2)    // 2MB
 
-struct CacheVC;
+class StripeWrite;
 
 class AggregateWriteBuffer
 {
@@ -133,22 +133,22 @@ public:
    */
   void copy_from(char *dest, int offset, size_t nbytes) const;
 
-  Queue<CacheVC, Continuation::Link_link> &get_pending_writers();
-  char                                    *get_buffer();
-  int                                      get_buffer_pos() const;
-  void                                     seek(int offset);
-  void                                     reset_buffer_pos();
-  int                                      get_bytes_pending_aggregation() const;
-  void                                     add_bytes_pending_aggregation(int size);
+  Queue<StripeWrite, Continuation::Link_link> &get_pending_writers();
+  char                                        *get_buffer();
+  int                                          get_buffer_pos() const;
+  void                                         seek(int offset);
+  void                                         reset_buffer_pos();
+  int                                          get_bytes_pending_aggregation() const;
+  void                                         add_bytes_pending_aggregation(int size);
 
 private:
-  Queue<CacheVC, Continuation::Link_link> _pending_writers;
-  char                                   *_buffer                    = nullptr;
-  int                                     _bytes_pending_aggregation = 0;
-  int                                     _buffer_pos                = 0;
+  Queue<StripeWrite, Continuation::Link_link> _pending_writers;
+  char                                       *_buffer                    = nullptr;
+  int                                         _bytes_pending_aggregation = 0;
+  int                                         _buffer_pos                = 0;
 };
 
-inline Queue<CacheVC, Continuation::Link_link> &
+inline Queue<StripeWrite, Continuation::Link_link> &
 AggregateWriteBuffer::get_pending_writers()
 {
   return this->_pending_writers;

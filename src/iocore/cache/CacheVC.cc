@@ -609,7 +609,6 @@ int
 CacheVC::removeEvent(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
   cancel_trigger();
-  set_io_not_in_progress();
   {
     STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
     if (!lock.is_locked()) {
@@ -634,45 +633,16 @@ CacheVC::removeEvent(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       }
       f.remove_aborted_writers = 1;
     }
-  Lread:
-    SET_HANDLER(&CacheVC::removeEvent);
-    if (!buf) {
-      goto Lcollision;
+    if (!this->read_fragment(key, FragmentKind::HEAD)) {
+      return EVENT_CONT;
     }
-    if (!stripe->dir_valid(&dir)) {
-      last_collision = nullptr;
-      goto Lcollision;
-    }
-    // check read completed correct FIXME: remove bad vols
-    if (!io.ok()) {
-      goto Ldone;
-    }
-    {
-      // verify that this is our document
-      Doc *doc = reinterpret_cast<Doc *>(buf->data());
-      /* should be first_key not key..right?? */
-      if (doc->first_key == key) {
-        ink_assert(doc->magic == DOC_MAGIC);
-        if (stripe->directory.remove(&key, stripe, &dir) > 0) {
-          if (od) {
-            stripe->close_write(this);
-          }
-          od = nullptr;
-          goto Lremoved;
-        }
-        goto Ldone;
+    if (fragment_read.status == FragmentStatus::FOUND && stripe->fragments->remove(key, fragment_read.ref)) {
+      if (od) {
+        stripe->close_write(this);
       }
+      od = nullptr;
+      goto Lremoved;
     }
-  Lcollision:
-    // check for collision
-    if (stripe->directory.probe(&key, stripe, &dir, &last_collision) > 0) {
-      int ret = do_read_call(&key);
-      if (ret == EVENT_RETURN) {
-        goto Lread;
-      }
-      return ret;
-    }
-  Ldone:
     ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
     ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
     if (od) {
@@ -1034,10 +1004,9 @@ CacheVC::scanOpenWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     // if the doc contains some data, then we need to create
     // a new directory entry for this fragment. Remember the
     // offset and the key in earliest_key
-    dir_assign(&od->first_dir, &dir);
+    od->first_ref = StripeEngine::ref_to(dir);
     if (doc->total_len) {
-      dir_assign(&od->single_doc_dir, &dir);
-      dir_set_tag(&od->single_doc_dir, doc->key.slice32(2));
+      od->single_doc_ref    = od->first_ref;
       od->single_doc_key    = doc->key;
       od->move_resident_alt = true;
     }
@@ -1079,10 +1048,12 @@ CacheVC::scanUpdateDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   // get volume lock
   STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
   if (lock.is_locked()) {
-    // insert a directory entry for the previous fragment
-    stripe->directory.overwrite(&first_key, stripe, &dir, &od->first_dir, false);
-    if (od->move_resident_alt) {
-      stripe->directory.insert(&od->single_doc_key, stripe, &od->single_doc_dir);
+    if (fragment_write.status == StoreStatus::STORED) {
+      // publish the previous fragment by its own key
+      stripe->fragments->publish(first_key, fragment_write.ref, od->first_ref);
+      if (od->move_resident_alt) {
+        stripe->fragments->publish(od->single_doc_key, od->single_doc_ref);
+      }
     }
     ink_assert(stripe->open_read(&first_key));
     ink_assert(this->od);

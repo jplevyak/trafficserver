@@ -61,12 +61,6 @@ public:
   }
 
   void
-  set_agg_len(int agg_len)
-  {
-    this->agg_len = agg_len;
-  }
-
-  void
   set_header_len(int header_len)
   {
     this->header_len = header_len;
@@ -85,10 +79,12 @@ public:
     this->f.readers = readers;
   }
 
-  void
-  mark_as_evacuator()
+  /// A write of what was set up, which can be added to @a stripe. It deletes itself once this has been told.
+  StripeWrite *
+  make_write(StripeSM *stripe)
   {
-    this->f.evacuator = true;
+    this->prepare_write();
+    return new StripeWrite(stripe, &this->fragment_write);
   }
 
   int

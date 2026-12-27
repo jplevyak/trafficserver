@@ -83,10 +83,7 @@ DbgCtl dbg_ctl_cache_agg{"cache_agg"};
 
 } // namespace
 
-static void init_document(CacheVC const *vc, Doc *doc, int const len);
-static void update_document_key(CacheVC *vc, Doc *doc);
-static void update_header_info(CacheVC *vc, Doc *doc);
-static int  evacuate_fragments(CacheKey *key, CacheKey *earliest_key, int force, StripeSM *stripe);
+static int evacuate_fragments(CacheKey *key, CacheKey *earliest_key, int force, StripeSM *stripe);
 
 struct StripeInitInfo {
   off_t       recover_pos;
@@ -643,9 +640,9 @@ new_DocEvacuator(int nbytes, StripeSM *stripe)
   c->op_type            = static_cast<int>(CacheOpType::Evacuate);
   ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
   ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
-  c->buf         = new_IOBufferData(iobuffer_size_to_index(nbytes, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
-  c->stripe      = stripe;
-  c->f.evacuator = 1;
+  c->buf                    = new_IOBufferData(iobuffer_size_to_index(nbytes, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
+  c->stripe                 = stripe;
+  c->stripe_write.evacuator = c;
   c->earliest_key.clear();
   SET_CONTINUATION_HANDLER(c, &CacheEvacuateDocVC::evacuateDocDone);
   return c;
@@ -779,10 +776,10 @@ StripeSM::aggWriteDone(int event, Event *e)
   }
   this->publish_position();
   set_io_not_in_progress();
-  // callback ready sync CacheVCs
-  CacheVC *c = nullptr;
+  // callback ready sync writes
+  StripeWrite *c = nullptr;
   while ((c = sync.dequeue())) {
-    if (UINT_WRAP_LTE(c->write_serial + 2, directory.header->write_serial)) {
+    if (UINT_WRAP_LTE(c->serial + 2, directory.header->write_serial)) {
       eventProcessor.schedule_imm(c, ET_CALL, AIO_EVENT_DONE);
     } else {
       sync.push(c); // put it back on the front
@@ -808,12 +805,12 @@ StripeSM::aggWriteDone(int event, Event *e)
    the eventProcessor to schedule events
 */
 int
-StripeSM::aggWrite(int event, void * /* e ATS_UNUSED */)
+StripeSM::aggWrite(int event, void *data)
 {
   ink_assert(!is_io_in_progress());
 
-  Que(CacheVC, link) tocall;
-  CacheVC *c;
+  Queue<StripeWrite, Continuation::Link_link> tocall;
+  StripeWrite                                *c;
 
   cancel_trigger();
 
@@ -831,8 +828,8 @@ Lagain:
       ink_assert(!tocall.head);
       ink_assert(false);
       while ((c = this->get_pending_writers().dequeue())) {
-        this->_write_buffer.add_bytes_pending_aggregation(-c->agg_len);
-        eventProcessor.schedule_imm(c, ET_CALL, AIO_EVENT_DONE);
+        this->_write_buffer.add_bytes_pending_aggregation(-static_cast<int>(c->size));
+        eventProcessor.schedule_imm(c->write ? static_cast<Continuation *>(c) : c->evacuator, ET_CALL, AIO_EVENT_DONE);
       }
       return EVENT_CONT;
     }
@@ -895,7 +892,7 @@ Lagain:
 Lwait:
   int ret = EVENT_CONT;
   while ((c = tocall.dequeue())) {
-    if (event == EVENT_CALL && c->mutex->thread_holding == mutex->thread_holding) {
+    if (event == EVENT_CALL && c == data) {
       ret = EVENT_RETURN;
     } else {
       eventProcessor.schedule_imm(c, ET_CALL, AIO_EVENT_DONE);
@@ -905,10 +902,10 @@ Lwait:
 }
 
 void
-StripeSM::aggregate_pending_writes(Queue<CacheVC, Continuation::Link_link> &tocall)
+StripeSM::aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &tocall)
 {
-  for (auto *c = static_cast<CacheVC *>(this->_write_buffer.get_pending_writers().head); c;) {
-    int writelen = c->agg_len;
+  for (auto *c = this->_write_buffer.get_pending_writers().head; c;) {
+    int writelen = c->size;
     // [amc] this is checked multiple places, on here was it strictly less.
     ink_assert(writelen <= AGG_SIZE);
     if (this->_write_buffer.get_buffer_pos() + writelen > AGG_SIZE ||
@@ -916,20 +913,21 @@ StripeSM::aggregate_pending_writes(Queue<CacheVC, Continuation::Link_link> &toca
       break;
     }
     DDbg(dbg_ctl_agg_read, "copying: %d, %" PRIu64 ", key: %d", this->_write_buffer.get_buffer_pos(),
-         this->directory.header->write_pos + this->_write_buffer.get_buffer_pos(), c->first_key.slice32(0));
+         this->directory.header->write_pos + this->_write_buffer.get_buffer_pos(),
+         (c->write ? c->write->object_key : c->evacuator->first_key).slice32(0));
     [[maybe_unused]] int wrotelen = this->_agg_copy(c);
     ink_assert(writelen == wrotelen);
     this->publish_position();
-    CacheVC *n = static_cast<CacheVC *>(c->link.next);
+    StripeWrite *n = static_cast<StripeWrite *>(c->link.next);
     this->_write_buffer.get_pending_writers().dequeue();
-    if (c->f.sync && c->f.use_first_key) {
-      CacheVC *last = this->sync.tail;
-      while (last && UINT_WRAP_LT(c->write_serial, last->write_serial)) {
-        last = static_cast<CacheVC *>(last->link.prev);
+    if (!c->write) {
+      c->evacuator->handleEvent(AIO_EVENT_DONE, nullptr);
+    } else if (c->write->is_synced) {
+      StripeWrite *last = this->sync.tail;
+      while (last && UINT_WRAP_LT(c->serial, last->serial)) {
+        last = static_cast<StripeWrite *>(last->link.prev);
       }
       this->sync.insert(c, last);
-    } else if (c->f.evacuator) {
-      c->handleEvent(AIO_EVENT_DONE, nullptr);
     } else {
       tocall.enqueue(c);
     }
@@ -938,20 +936,22 @@ StripeSM::aggregate_pending_writes(Queue<CacheVC, Continuation::Link_link> &toca
 }
 
 int
-StripeSM::_agg_copy(CacheVC *vc)
+StripeSM::_agg_copy(StripeWrite *write)
 {
-  if (vc->f.evacuator) {
-    return this->_copy_evacuator_to_aggregation(vc);
+  write->is_copied = true;
+  if (write->write) {
+    return this->_copy_writer_to_aggregation(write);
   } else {
-    return this->_copy_writer_to_aggregation(vc);
+    return this->_copy_evacuator_to_aggregation(write);
   }
 }
 
 int
-StripeSM::_copy_evacuator_to_aggregation(CacheVC *vc)
+StripeSM::_copy_evacuator_to_aggregation(StripeWrite *write)
 {
-  Doc *doc         = reinterpret_cast<Doc *>(vc->buf->data());
-  int  approx_size = this->round_to_approx_size(doc->len);
+  CacheVC *vc          = write->evacuator;
+  Doc     *doc         = reinterpret_cast<Doc *>(vc->buf->data());
+  int      approx_size = this->round_to_approx_size(doc->len);
 
   ts::Metrics::Counter::increment(cache_rsb.gc_frags_evacuated);
   ts::Metrics::Counter::increment(this->cache_vol->vol_rsb.gc_frags_evacuated);
@@ -969,133 +969,35 @@ StripeSM::_copy_evacuator_to_aggregation(CacheVC *vc)
 }
 
 int
-StripeSM::_copy_writer_to_aggregation(CacheVC *vc)
+StripeSM::_copy_writer_to_aggregation(StripeWrite *stripe_write)
 {
-  off_t          doc_offset{this->directory.header->write_pos + this->get_agg_buf_pos()};
-  uint32_t       len         = vc->write_len + vc->header_len + vc->frag_len + sizeof(Doc);
-  Doc           *doc         = this->_write_buffer.emplace(this->round_to_approx_size(len));
-  IOBufferBlock *res_alt_blk = nullptr;
+  ink_assert(this->mutex.get()->thread_holding == this_ethread());
+  FragmentWrite const &write = *stripe_write->write;
+  off_t                doc_offset{this->directory.header->write_pos + this->get_agg_buf_pos()};
+  Doc                 *doc = this->_write_buffer.emplace(stripe_write->size);
 
-  ink_assert(!has_alternates(vc->frag_type) || len != sizeof(Doc));
-  ink_assert(this->round_to_approx_size(len) == vc->agg_len);
-  // update copy of directory entry for this document
-  dir_set_approx_size(&vc->dir, vc->agg_len);
-  dir_set_offset(&vc->dir, this->offset_to_vol_offset(doc_offset));
-  ink_assert(this->vol_offset(&vc->dir) < (this->skip + this->len));
-  dir_set_phase(&vc->dir, this->directory.header->phase);
+  ink_assert(!has_alternates(write.type) || write.header_size || write.data_size);
+  ink_assert(this->round_to_approx_size(write.doc_size()) == stripe_write->size);
 
-  // fill in document header
-  init_document(vc, doc, len);
-  doc->sync_serial = this->directory.header->sync_serial;
-  vc->write_serial = doc->write_serial = this->directory.header->write_serial;
-  if (vc->get_pin_in_cache()) {
-    dir_set_pinned(&vc->dir, 1);
-    doc->pin(vc->get_pin_in_cache());
-  } else {
-    dir_set_pinned(&vc->dir, 0);
-    doc->unpin();
-  }
+  dir_set_approx_size(&stripe_write->dir, stripe_write->size);
+  dir_set_offset(&stripe_write->dir, this->offset_to_vol_offset(doc_offset));
+  ink_assert(this->vol_offset(&stripe_write->dir) < (this->skip + this->len));
+  dir_set_phase(&stripe_write->dir, this->directory.header->phase);
+  dir_set_head(&stripe_write->dir, write.kind != FragmentKind::BODY);
+  dir_set_pinned(&stripe_write->dir, write.pin_time != 0);
 
-  update_document_key(vc, doc);
-
-  if (vc->f.rewrite_resident_alt) {
-    ink_assert(vc->f.use_first_key);
-    Doc *res_doc   = reinterpret_cast<Doc *>(vc->first_buf->data());
-    res_alt_blk    = new_IOBufferBlock(vc->first_buf, res_doc->data_len(), sizeof(Doc) + res_doc->hlen);
-    doc->key       = res_doc->key;
-    doc->total_len = res_doc->data_len();
-  }
-  // update the new_info object_key, and total_len and dirinfo
-  if (vc->header_len) {
-    ink_assert(vc->f.use_first_key);
-    update_header_info(vc, doc);
-    // the single fragment flag is not used in the write call.
-    // putting it in for completeness.
-    vc->f.single_fragment = doc->single_fragment();
-  }
-  // move data
-  if (vc->write_len) {
-    ink_assert(this->mutex.get()->thread_holding == this_ethread());
-
+  write.copy_to(doc);
+  doc->sync_serial     = this->directory.header->sync_serial;
+  doc->write_serial    = this->directory.header->write_serial;
+  stripe_write->serial = doc->write_serial;
+  if (write.data_size) {
     ts::Metrics::Counter::increment(cache_rsb.write_bytes);
     ts::Metrics::Counter::increment(this->cache_vol->vol_rsb.write_bytes);
-
-    if (vc->f.rewrite_resident_alt) {
-      doc->set_data(vc->write_len, res_alt_blk, 0);
-    } else {
-      doc->set_data(vc->write_len, vc->blocks.get(), vc->offset);
-    }
   }
   if (cache_config_enable_checksum) {
     doc->calculate_checksum();
   }
-  if (has_alternates(vc->frag_type) && vc->f.single_fragment) {
-    ink_assert(doc->hlen);
-  }
-
-  if (res_alt_blk) {
-    res_alt_blk->free();
-  }
-
-  return vc->agg_len;
-}
-
-static void
-init_document(CacheVC const *vc, Doc *doc, int const len)
-{
-  doc->magic     = DOC_MAGIC;
-  doc->len       = len;
-  doc->hlen      = vc->header_len;
-  doc->doc_type  = vc->frag_type;
-  doc->v_major   = CACHE_DB_MAJOR_VERSION;
-  doc->v_minor   = CACHE_DB_MINOR_VERSION;
-  doc->unused    = 0; // force this for forward compatibility.
-  doc->total_len = vc->total_len;
-  doc->first_key = vc->first_key;
-  doc->checksum  = DOC_NO_CHECKSUM;
-}
-
-static void
-update_document_key(CacheVC *vc, Doc *doc)
-{
-  if (vc->f.use_first_key) {
-    if (doc->data_len() || vc->f.allow_empty_doc) {
-      doc->key = vc->earliest_key;
-    } else { // the vector is being written by itself
-      if (vc->earliest_key.is_zero()) {
-        do {
-          rand_CacheKey(&doc->key);
-        } while (DIR_MASK_TAG(doc->key.slice32(2)) == DIR_MASK_TAG(vc->first_key.slice32(2)));
-      } else {
-        prev_CacheKey(&doc->key, &vc->earliest_key);
-      }
-    }
-    dir_set_head(&vc->dir, true);
-  } else {
-    doc->key = vc->key;
-    dir_set_head(&vc->dir, !vc->fragment);
-  }
-}
-
-static void
-update_header_info(CacheVC *vc, Doc *doc)
-{
-  if (has_alternates(vc->frag_type)) {
-    ink_assert(vc->write_vector->count() > 0);
-    if (!vc->f.update && !vc->f.evac_vector) {
-      ink_assert(!(vc->first_key.is_zero()));
-      vc->write_vector->get(vc->alternate_index)->set_object_size(vc->total_len);
-    }
-    // update + data_written =>  Update case (b)
-    // need to change the old alternate's object length
-    if (vc->f.update && vc->total_len) {
-      vc->write_vector->get(vc->alternate_index)->set_object_size(vc->total_len);
-    }
-    ink_assert(!(((uintptr_t)&doc->hdr()[0]) & (sizeof(uint64_t) - 1)));
-    ink_assert(vc->header_len == vc->write_vector->marshal(doc->hdr(), vc->header_len));
-  } else {
-    memcpy(doc->hdr(), vc->header_to_write, vc->header_len);
-  }
+  return stripe_write->size;
 }
 
 void
@@ -1302,24 +1204,26 @@ StripeSM::evacuateWrite(CacheEvacuateDocVC *evacuator, int event, Event *e)
 {
   // push to front of aggregation write list, so it is written first
 
-  evacuator->agg_len = round_to_approx_size((reinterpret_cast<Doc *>(evacuator->buf->data()))->len);
-  this->_write_buffer.add_bytes_pending_aggregation(evacuator->agg_len);
+  StripeWrite *write = &evacuator->stripe_write;
+  write->size        = round_to_approx_size((reinterpret_cast<Doc *>(evacuator->buf->data()))->len);
+  this->_write_buffer.add_bytes_pending_aggregation(write->size);
   /* insert the evacuator after all the other evacuators */
-  CacheVC *cur   = static_cast<CacheVC *>(this->_write_buffer.get_pending_writers().head);
-  CacheVC *after = nullptr;
-  for (; cur && cur->f.evacuator; cur = static_cast<CacheVC *>(cur->link.next)) {
+  StripeWrite *cur   = this->_write_buffer.get_pending_writers().head;
+  StripeWrite *after = nullptr;
+  for (; cur && !cur->write; cur = static_cast<StripeWrite *>(cur->link.next)) {
     after = cur;
   }
-  ink_assert(evacuator->agg_len <= AGG_SIZE);
-  this->_write_buffer.get_pending_writers().insert(evacuator, after);
+  ink_assert(write->size <= AGG_SIZE);
+  this->_write_buffer.get_pending_writers().insert(write, after);
   return aggWrite(event, e);
 }
 
 bool
-StripeSM::add_writer(CacheVC *vc)
+StripeSM::add_writer(StripeWrite *stripe_write)
 {
-  ink_assert(vc);
-  this->_write_buffer.add_bytes_pending_aggregation(vc->agg_len);
+  ink_assert(stripe_write && stripe_write->write);
+  FragmentWrite const &write = *stripe_write->write;
+  this->_write_buffer.add_bytes_pending_aggregation(stripe_write->size);
   // An extra AGG_SIZE is added to the backlog here, but not in
   // open_write, at the time I'm writing this comment. I venture to
   // guess that because the stripe lock may be released between
@@ -1330,21 +1234,21 @@ StripeSM::add_writer(CacheVC *vc)
   // than we thought we did. The solution to the problem was to permit
   // an aggregation buffer extra of backlog here. That's my analysis.
   bool agg_error =
-    (vc->agg_len > AGG_SIZE || vc->header_len + sizeof(Doc) > MAX_FRAG_SIZE ||
-     (!vc->f.readers && (this->_write_buffer.get_bytes_pending_aggregation() > cache_config_agg_write_backlog + AGG_SIZE) &&
-      vc->write_len));
+    (stripe_write->size > AGG_SIZE || write.header_size + sizeof(Doc) > MAX_FRAG_SIZE ||
+     (!write.has_readers && (this->_write_buffer.get_bytes_pending_aggregation() > cache_config_agg_write_backlog + AGG_SIZE) &&
+      write.data_size));
 #ifdef CACHE_AGG_FAIL_RATE
-  agg_error = agg_error || ((uint32_t)vc->mutex->thread_holding->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
+  agg_error = agg_error || ((uint32_t)mutex->thread_holding->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
 #endif
 
   if (agg_error) {
-    this->_write_buffer.add_bytes_pending_aggregation(-vc->agg_len);
+    this->_write_buffer.add_bytes_pending_aggregation(-static_cast<int>(stripe_write->size));
   } else {
-    ink_assert(vc->agg_len <= AGG_SIZE);
-    if (vc->f.evac_vector) {
-      this->get_pending_writers().push(vc);
+    ink_assert(stripe_write->size <= AGG_SIZE);
+    if (write.is_urgent) {
+      this->get_pending_writers().push(stripe_write);
     } else {
-      this->get_pending_writers().enqueue(vc);
+      this->get_pending_writers().enqueue(stripe_write);
     }
   }
 
@@ -1413,7 +1317,7 @@ StripeSM::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
   StripeSM *stripe    = this;
   bool      agg_error = false;
   if (!cont->f.remove) {
-    agg_error = (!cont->f.update && this->_write_buffer.get_bytes_pending_aggregation() > cache_config_agg_write_backlog);
+    agg_error = (!cont->f.update && fragments->is_behind());
 #ifdef CACHE_AGG_FAIL_RATE
     agg_error = agg_error || ((uint32_t)mutex->thread_holding->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
 #endif

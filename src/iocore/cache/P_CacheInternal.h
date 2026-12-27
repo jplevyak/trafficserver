@@ -284,6 +284,8 @@ free_CacheVCCommon(CacheVC *cont)
   cont->first_buf.clear();
   ink_assert(!cont->fragment_read.is_waiting());
   cont->fragment_read.buf.clear();
+  ink_assert(cont->fragment_write.status != StoreStatus::WAITING);
+  cont->fragment_write.data.clear();
   cont->blocks.clear();
   cont->writer_buf.clear();
   cont->alternate_index = CACHE_ALT_INDEX_DEFAULT;
@@ -359,13 +361,6 @@ CacheVC::do_read_call(CacheKey *akey)
   return handleRead(EVENT_CALL, nullptr);
 }
 
-inline int
-CacheVC::do_write_call()
-{
-  PUSH_HANDLER(&CacheVC::handleWrite);
-  return handleWrite(EVENT_CALL, nullptr);
-}
-
 inline void
 CacheVC::cancel_trigger()
 {
@@ -401,44 +396,6 @@ CacheVC::die()
     }
     return EVENT_CONT;
   }
-}
-
-inline int
-CacheVC::handleWriteLock(int /* event ATS_UNUSED */, Event *e)
-{
-  cancel_trigger();
-  int ret = 0;
-  {
-    STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
-    if (!lock.is_locked()) {
-      ts::Metrics::Counter::increment(cache_rsb.stripe_lock_contention);
-      if (stripe->cache_vol) {
-        ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.stripe_lock_contention);
-      }
-      set_agg_write_in_progress();
-      trigger = mutex->thread_holding->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
-      return EVENT_CONT;
-    }
-    ret = handleWrite(EVENT_CALL, e);
-  }
-  if (ret == EVENT_RETURN) {
-    return handleEvent(AIO_EVENT_DONE, nullptr);
-  }
-  return EVENT_CONT;
-}
-
-inline int
-CacheVC::do_write_lock()
-{
-  PUSH_HANDLER(&CacheVC::handleWriteLock);
-  return handleWriteLock(EVENT_NONE, nullptr);
-}
-
-inline int
-CacheVC::do_write_lock_call()
-{
-  PUSH_HANDLER(&CacheVC::handleWriteLock);
-  return handleWriteLock(EVENT_CALL, nullptr);
 }
 
 inline bool

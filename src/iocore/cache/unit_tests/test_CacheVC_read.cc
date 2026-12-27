@@ -265,10 +265,21 @@ TEST_CASE("openWriteOverwrite keeps a corrupt Doc out of first_buf", "[cache][wr
   CacheVC *writer = &vc;
   SET_CONTINUATION_HANDLER(writer, &CacheVC::openWriteOverwrite);
 
+  // Go on from where the head has been read from disk.
   make_doc(vc, key, c.len, 0);
-  run_read_done(vc, 4096);
+  StripeEngine::Search search;
+  search.dir    = dir;
+  search.next   = StripeEngine::Search::Next::LOADED;
+  search.buf    = vc.buf;
+  search.nbytes = 4096;
+  SCOPED_MUTEX_LOCK(lock, vc.mutex, this_ethread());
+  vc.fragment_read.is_for_client = false;
+  vc.fragment_read.key           = key;
+  vc.fragment_read.reader        = &vc;
+  REQUIRE(stripe.stripe_engine.resume(vc.fragment_read, std::move(search)));
+  vc.handleEvent(FRAGMENT_EVENT_READ, nullptr);
 
   CHECK(callback.event == CACHE_EVENT_OPEN_WRITE);
   CHECK(static_cast<bool>(vc.first_buf) == c.exposed);
-  CHECK(dir_offset(&od.first_dir) == dir_offset(&dir));
+  CHECK(static_cast<bool>(od.first_ref) == c.exposed);
 }

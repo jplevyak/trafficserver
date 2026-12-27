@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include "FragmentEngine.h"
 #include "P_CacheAlternateVector.h"
 #include "iocore/cache/CacheDefs.h"
 #include "iocore/eventsystem/Continuation.h"
@@ -231,14 +232,14 @@ struct OpenDirEntry {
   CacheAlternateVector                    vector;  // Vector for the document. Each writer
                                                    // maintains a pointer to this vector and
                                                    // writes it down to disk.
-  CacheKey single_doc_key;                         // Key for the resident alternate.
-  Dir      single_doc_dir;                         // Directory for the resident alternate
-  Dir      first_dir;                              // Dir for the vector. If empty, a new dir is
-                                                   // inserted, otherwise this dir is overwritten
+  CacheKey    single_doc_key;                      // Key for the resident alternate.
+  FragmentRef single_doc_ref;                      // The head that has the resident alternate.
+  FragmentRef first_ref;                           // The head as it is stored. If empty, a new one is
+                                                   // published, otherwise this one is replaced.
   uint16_t num_writers;                            // num of current writers
   uint16_t max_writers;                            // max number of simultaneous writers allowed
-  bool     dont_update_directory;                  // if set, the first_dir is not updated.
-  bool     move_resident_alt;                      // if set, single_doc_dir is inserted.
+  bool     dont_update_directory;                  // if set, the head is not published.
+  bool     move_resident_alt;                      // if set, single_doc_ref is published by its own key.
   bool     reading_vec;                            // somebody is currently reading the vector
   bool     writing_vec;                            // somebody is currently writing the vector
 

@@ -100,9 +100,9 @@ OpenDir::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
   od->move_resident_alt     = false;
   od->reading_vec           = false;
   od->writing_vec           = false;
-  dir_clear(&od->first_dir);
-  cont->od           = od;
-  cont->write_vector = &od->vector;
+  od->first_ref             = {};
+  cont->od                  = od;
+  cont->write_vector        = &od->vector;
   bucket[b].push(od);
   occupancy[index_of(cont->first_key)].fetch_add(1, std::memory_order_release);
   return 1;

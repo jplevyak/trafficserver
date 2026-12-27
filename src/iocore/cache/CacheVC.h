@@ -151,12 +151,20 @@ struct CacheVC : public CacheVConnection {
   bool        load_from_last_open_read_call();
   bool        load_from_aggregation_buffer();
   int         do_read_call(CacheKey *akey);
-  int         handleWrite(int event, Event *e);
-  int         handleWriteLock(int event, Event *e);
-  int         do_write_call();
-  int         do_write_lock();
-  int         do_write_lock_call();
-  int         do_sync(uint32_t target_write_serial);
+  /// Set up fragment_write from the state of this.
+  void prepare_write();
+  /** Store the fragment that the state of this describes.
+
+      @return @c EVENT_RETURN if that is done. If not then this will be called with @c FRAGMENT_EVENT_STORED.
+   */
+  int do_write_call();
+  /// The same, but if it is done at once then this is called for that too. So the caller must not hold the stripe lock.
+  int do_write();
+  int handleWriteDone(int event, Event *e);
+  /// Take what came of the write.
+  void finish_write();
+  /// Publish a fragment of the body that was stored, and go on to the next. The caller has the stripe lock.
+  void add_body_fragment();
 
   int openReadClose(int event, Event *e);
   int openReadReadDone(int event, Event *e);
@@ -249,7 +257,7 @@ struct CacheVC : public CacheVConnection {
   // These are variables that are always set to the correct values
   // before being used by the CacheVC
   CacheKey key, first_key, earliest_key, update_key;
-  Dir      dir, earliest_dir, overwrite_dir, first_dir;
+  Dir      dir, earliest_dir, overwrite_dir;
   // end Region A
 
   // Start Region B
@@ -277,16 +285,14 @@ struct CacheVC : public CacheVConnection {
   // Give every new member in this region a default member initializer.
   VIO                   vio;
   FragmentRead          fragment_read;
+  FragmentWrite         fragment_write;
   FragmentRef           first_ref;    ///< The head that is being read.
-  FragmentRef           earliest_ref; ///< The first fragment of the body that is being read.
+  FragmentRef           earliest_ref; ///< The first fragment of the body that is being read or written.
   CacheFragType         frag_type      = CACHE_FRAG_TYPE_NONE;
   CacheAlternateVector *write_vector   = nullptr;
   CacheReadPolicy      *policy         = nullptr; // how to read, or nullptr to take the first alternate
-  int                   header_len     = 0;       // for communicating with agg_copy
-  int                   frag_len       = 0;       // for communicating with agg_copy
-  uint32_t              write_len      = 0;       // for communicating with agg_copy
-  uint32_t              agg_len        = 0;       // for communicating with aggWrite
-  uint32_t              write_serial   = 0;       // serial of the final write for SYNC
+  int                   header_len     = 0;       // for prepare_write
+  uint32_t              write_len      = 0;       // for prepare_write
   StripeSM             *stripe         = nullptr;
   const Dir            *last_collision = nullptr;
   Event                *trigger        = nullptr;
@@ -320,7 +326,6 @@ struct CacheVC : public CacheVConnection {
       unsigned int overwrite               : 1; // overwrite first_key Dir if it exists
       unsigned int close_complete          : 1; // WRITE_COMPLETE is final
       unsigned int sync                    : 1; // write to be committed to durable storage before WRITE_COMPLETE
-      unsigned int evacuator               : 1;
       unsigned int single_fragment         : 1;
       unsigned int evac_vector             : 1;
       unsigned int lookup                  : 1;

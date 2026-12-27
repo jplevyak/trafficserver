@@ -29,6 +29,7 @@
 
 #include <array>
 #include <cerrno>
+#include <memory>
 
 // Required by main.h
 int  cache_vols           = 1;
@@ -40,13 +41,11 @@ namespace
 void
 init_writer(FakeVC &vc, StripeSM *stripe)
 {
-  // Sharing the stripe mutex lets aggWrite(EVENT_CALL) return the writer instead of scheduling a callback to it.
   vc.mutex  = stripe->mutex;
   vc.stripe = stripe;
   rand_CacheKey(&vc.key);
   vc.set_test_data("yay", 4);
   vc.set_write_len(4);
-  vc.set_agg_len(stripe->round_to_approx_size(vc.write_len + vc.header_len + vc.frag_len + sizeof(Doc)));
 }
 
 // The doc of a head writer carries earliest_key, but openWriteCloseHeadDone registers its entry under first_key.
@@ -92,21 +91,24 @@ public:
     init_writer(writers[0], stripe);      // case 1 - Sits at write_pos, the start of the buffer.
     init_writer(writers[1], stripe);      // case 2 - Sits past write_pos, so its offset includes its position in the buffer.
     init_head_writer(writers[2], stripe); // case 3 - A head: registered under first_key, not its doc's key.
-    int agg_len = 0;
-    for (auto &vc : writers) {
-      REQUIRE(stripe->add_writer(&vc));
-      agg_len += vc.agg_len;
-    }
-
     // Below the high water mark and with no sync writer, aggWrite fills the buffer without starting the disk write.
-    stripe->aggWrite(EVENT_CALL, nullptr);
+    std::array<std::unique_ptr<StripeWrite>, 3> writes;
+    int                                         agg_len = 0;
+    for (std::size_t i = 0; i < writers.size(); ++i) {
+      writes[i].reset(writers[i].make_write(stripe));
+      REQUIRE(stripe->add_writer(writes[i].get()));
+      REQUIRE(stripe->aggWrite(EVENT_CALL, writes[i].get()) == EVENT_RETURN);
+      agg_len += writes[i]->size;
+    }
     REQUIRE(!stripe->is_io_in_progress());
     REQUIRE(stripe->get_agg_buf_pos() == agg_len);
     CHECK(stripe->is_position_published());
 
     // A writer inserts its entry as soon as its doc is in the buffer, before the disk write completes.
-    for (auto &vc : writers) {
-      REQUIRE(stripe->directory.insert(registered_key(vc), stripe, &vc.dir));
+    std::array<FragmentRef, 3> refs;
+    for (std::size_t i = 0; i < writers.size(); ++i) {
+      refs[i] = StripeEngine::ref_to(writes[i]->dir);
+      stripe->fragments->publish(*registered_key(writers[i]), refs[i]);
     }
 
     int64_t used_before     = ts::Metrics::Gauge::load(cache_rsb.direntries_used);
@@ -125,8 +127,8 @@ public:
     CHECK(ts::Metrics::Gauge::load(cache_rsb.direntries_used) == used_before - static_cast<int64_t>(writers.size()));
     CHECK(ts::Metrics::Gauge::load(stripe->cache_vol->vol_rsb.direntries_used) ==
           vol_used_before - static_cast<int64_t>(writers.size()));
-    for (auto &vc : writers) {
-      CHECK(stripe->directory.remove(registered_key(vc), stripe, &vc.dir) == 0);
+    for (std::size_t i = 0; i < writers.size(); ++i) {
+      CHECK(!stripe->fragments->remove(*registered_key(writers[i]), refs[i]));
     }
 
     stripe->agg_wrap();

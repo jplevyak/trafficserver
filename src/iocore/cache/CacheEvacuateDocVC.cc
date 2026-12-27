@@ -104,9 +104,8 @@ CacheEvacuateDocVC::evacuateDocDone(int /* event ATS_UNUSED */, Event * /* e ATS
         DDbg(dbg_ctl_cache_evac, "evacuating vector: %X %" PRId64, doc->first_key.slice32(0), dir_offset(&this->overwrite_dir));
         if ((cod = this->stripe->open_read(&doc->first_key))) {
           // writer  exists
-          DDbg(dbg_ctl_cache_evac, "overwriting the open directory %X %" PRId64 " %" PRId64, doc->first_key.slice32(0),
-               dir_offset(&cod->first_dir), dir_offset(&this->dir));
-          cod->first_dir = this->dir;
+          DDbg(dbg_ctl_cache_evac, "overwriting the open directory %X %" PRId64, doc->first_key.slice32(0), dir_offset(&this->dir));
+          cod->first_ref = StripeEngine::ref_to(this->dir);
         }
         if (this->stripe->directory.overwrite(&doc->first_key, this->stripe, &this->dir, &this->overwrite_dir)) {
           int64_t o = dir_offset(&this->overwrite_dir), n = dir_offset(&this->dir);

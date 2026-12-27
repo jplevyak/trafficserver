@@ -26,7 +26,45 @@
 #include "FragmentEngine.h"
 #include "P_CacheDir.h"
 
+#include "iocore/eventsystem/Continuation.h"
+
+struct CacheVC;
 class StripeSM;
+
+/** A fragment on its way to the write buffer of a stripe.
+
+    It is either a new one or a copy of one that would be overwritten. That is written by its evacuator, which owns this. The
+    stripe lock protects it while it is queued.
+ */
+class StripeWrite final : public Continuation
+{
+public:
+  StripeWrite() : Continuation(nullptr) {}
+  /// Deletes itself once the writer has been told.
+  StripeWrite(StripeSM *stripe, FragmentWrite *write);
+
+  /** Queue the fragment, and write what is queued if the stripe can.
+
+      @return @c true if it is done, and then the writer has yet to be told.
+   */
+  bool start();
+
+  /// Give the answer to the writer.
+  void answer();
+
+  FragmentWrite *write     = nullptr;
+  CacheVC       *evacuator = nullptr; ///< Its @c buf has the fragment, if there is no @c write.
+  uint32_t       size      = 0;       ///< Rounded, as it takes up in the stripe.
+  uint32_t       serial    = 0;       ///< The write of the stripe that it is part of.
+  Dir            dir;                 ///< Where it was put.
+  bool           is_copied = false;   ///< To the write buffer.
+
+private:
+  int _retry(int event, void *data);
+  int _done(int event, void *data);
+
+  StripeSM *_stripe = nullptr;
+};
 
 /** Stores fragments in a stripe of a disk, with its directory, RAM cache and write buffer.
 
@@ -59,7 +97,11 @@ public:
   bool try_read(FragmentRead &read) override;
   bool read(FragmentRead &read) override;
   void cancel(FragmentRead &read) override;
-  void remove(CacheKey const &key, FragmentRef ref) override;
+  bool store(FragmentWrite &write) override;
+  void publish(CacheKey const &key, FragmentRef ref, FragmentRef old = {}) override;
+  bool replace(CacheKey const &key, FragmentRef ref, FragmentRef old) override;
+  bool is_behind() const override;
+  bool remove(CacheKey const &key, FragmentRef ref) override;
   void keep(FragmentRef ref) override;
   void release(FragmentRef ref) override;
 

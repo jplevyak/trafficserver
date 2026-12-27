@@ -31,6 +31,7 @@ add_library(
     CacheShm.cc
     CacheVC.cc
     CacheWrite.cc
+    FragmentEngine.cc
     PreservationTable.cc
     RamCacheCLFUS.cc
     RamCacheLRU.cc

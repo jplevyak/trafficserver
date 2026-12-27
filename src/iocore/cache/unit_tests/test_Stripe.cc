@@ -110,26 +110,28 @@ TEST_CASE("The behavior of StripeSM::add_writer.")
   FakeVC    vc;
   CacheDisk disk;
   init_disk(disk);
-  StripeSM stripe{&disk, 10, 0};
+  StripeSM    stripe{&disk, 10, 0};
+  StripeWrite write;
+  write.write = &vc.fragment_write;
 
   SECTION("Branch tests.")
   {
     AddWriterBranchTest test_parameters = GENERATE(from_range(add_writer_branch_test_cases));
     INFO("Initial buffer size: " << test_parameters.initial_buffer_size);
-    INFO("VC agg_len: " << test_parameters.agg_len);
+    INFO("write size: " << test_parameters.agg_len);
     INFO("VC header length: " << test_parameters.header_len);
     INFO("VC write length: " << test_parameters.write_len);
     INFO("VC readers: " << test_parameters.readers);
     INFO("Expected result: " << (test_parameters.result ? "true" : "false"));
-    vc.set_agg_len(AGG_SIZE);
+    write.size = AGG_SIZE;
     for (int pending = 0; pending <= test_parameters.initial_buffer_size; pending += AGG_SIZE) {
-      stripe.add_writer(&vc);
+      stripe.add_writer(&write);
     }
-    vc.set_agg_len(test_parameters.agg_len);
-    vc.set_write_len(test_parameters.write_len);
-    vc.set_header_len(test_parameters.header_len);
-    vc.set_readers(test_parameters.readers);
-    bool result = stripe.add_writer(&vc);
+    write.size                    = test_parameters.agg_len;
+    vc.fragment_write.data_size   = test_parameters.write_len;
+    vc.fragment_write.header_size = test_parameters.header_len;
+    vc.fragment_write.has_readers = test_parameters.readers;
+    bool result                   = stripe.add_writer(&write);
     CHECK(test_parameters.result == result);
   }
 
@@ -137,25 +139,25 @@ TEST_CASE("The behavior of StripeSM::add_writer.")
   {
     SECTION("agg_len")
     {
-      vc.set_agg_len(AGG_SIZE);
-      bool result = stripe.add_writer(&vc);
+      write.size  = AGG_SIZE;
+      bool result = stripe.add_writer(&write);
       CHECK(true == result);
     }
 
     SECTION("header_len")
     {
-      vc.set_header_len(MAX_FRAG_SIZE - sizeof(Doc));
-      bool result = stripe.add_writer(&vc);
+      vc.fragment_write.header_size = MAX_FRAG_SIZE - sizeof(Doc);
+      bool result                   = stripe.add_writer(&write);
       CHECK(true == result);
     }
 
     SECTION("initial pending bytes")
     {
-      vc.set_agg_len(1);
+      write.size = 1;
       for (int pending = 0; pending < AGG_SIZE + cache_config_agg_write_backlog; pending += 1) {
-        stripe.add_writer(&vc);
+        stripe.add_writer(&write);
       }
-      bool result = stripe.add_writer(&vc);
+      bool result = stripe.add_writer(&write);
       CHECK(true == result);
     }
   }
@@ -164,7 +166,7 @@ TEST_CASE("The behavior of StripeSM::add_writer.")
 // This test case demonstrates how to set up a StripeSM and make
 // a call to aggWrite without causing memory errors. It uses a
 // tmpfile for the StripeSM to write to.
-TEST_CASE("aggWrite behavior with f.evacuator unset")
+TEST_CASE("aggWrite behavior with a write")
 {
   CacheDisk disk;
   init_disk(disk);
@@ -176,14 +178,13 @@ TEST_CASE("aggWrite behavior with f.evacuator unset")
   char const        *source = "yay";
   vc.set_test_data(source, 4);
   vc.set_write_len(4);
-  vc.set_agg_len(stripe.round_to_approx_size(vc.write_len + vc.header_len + vc.frag_len));
-  stripe.add_writer(&vc);
 
   SECTION("Given the aggregation buffer is only partially full and no sync, "
           "when we call aggWrite, "
           "then nothing should be written to disk.")
   {
     header.agg_pos = 0;
+    stripe.add_writer(vc.make_write(&stripe));
     {
       SCOPED_MUTEX_LOCK(lock, stripe.mutex, this_ethread());
       stripe.aggWrite(EVENT_NONE, 0);
@@ -199,9 +200,9 @@ TEST_CASE("aggWrite behavior with f.evacuator unset")
     cache_config_enable_checksum = true;
     vc.f.sync                    = 1;
     vc.f.use_first_key           = 1;
-    vc.write_serial              = 1;
     header.write_serial          = 10;
     int document_offset          = header.write_pos;
+    stripe.add_writer(vc.make_write(&stripe));
     {
       SCOPED_MUTEX_LOCK(lock, stripe.mutex, this_ethread());
       stripe.aggWrite(EVENT_NONE, 0);
@@ -269,11 +270,10 @@ TEST_CASE("aggWrite behavior with f.evacuator unset")
   }
 }
 
-// When f.evacuator is set, vc.buf must contain a Doc object including headers
-// and data.
+// The buf of an evacuator must contain a Doc object including headers and data.
 // We don't use a CacheEvacuateDocVC because the behavior under test depends
-// only on the presence of the f.evacuator flag.
-TEST_CASE("aggWrite behavior with f.evacuator set")
+// only on the evacuator being set.
+TEST_CASE("aggWrite behavior with an evacuator")
 {
   CacheDisk disk;
   init_disk(disk);
@@ -292,17 +292,20 @@ TEST_CASE("aggWrite behavior with f.evacuator set")
   std::memcpy(source, &doc, sizeof(doc));
   std::memcpy(source + sizeof(Doc), yay, 4);
   vc.set_test_data(source, sizeof(Doc) + 4);
-  vc.set_write_len(stripe.round_to_approx_size(doc.len));
-  vc.set_agg_len(stripe.round_to_approx_size(vc.write_len + vc.header_len + vc.frag_len));
-  vc.mark_as_evacuator();
-  stripe.add_writer(&vc);
+  dir_clear(&vc.overwrite_dir);
+  StripeWrite write;
+  write.evacuator = &vc;
+  write.size      = stripe.round_to_approx_size(doc.len);
+  stripe.get_pending_writers().enqueue(&write);
 
-  SECTION("Given the aggregation buffer is partially full, sync is set, "
+  SECTION("Given the aggregation buffer is partially full and something waits for a sync, "
           "when we schedule aggWrite with a VC buffer containing 'yay', ")
   {
-    vc.f.sync           = 1;
-    vc.f.use_first_key  = 1;
-    vc.write_serial     = 1;
+    WaitingVC synced{&stripe};
+    synced.set_write_len(4);
+    synced.f.sync          = 1;
+    synced.f.use_first_key = 1;
+    stripe.add_writer(synced.make_write(&stripe));
     header.write_serial = 10;
     int document_offset = header.write_pos;
     {
@@ -310,6 +313,7 @@ TEST_CASE("aggWrite behavior with f.evacuator set")
       stripe.aggWrite(EVENT_NONE, 0);
     }
     vc.wait_for_callback();
+    synced.wait_for_callback();
 
     SECTION("then some bytes should be written to disk")
     {

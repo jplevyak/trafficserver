@@ -78,10 +78,11 @@ bool
 CacheVC::read_fragment(CacheKey const &fragment_key, FragmentKind kind)
 {
   if (fragment_read.status == FragmentStatus::NONE) {
-    fragment_read.key         = fragment_key;
-    fragment_read.kind        = kind;
-    fragment_read.object_size = doc_len;
-    fragment_read.reader      = this;
+    fragment_read.key           = fragment_key;
+    fragment_read.kind          = kind;
+    fragment_read.object_size   = doc_len;
+    fragment_read.is_for_client = vio.op == VIO::READ;
+    fragment_read.reader        = this;
     return stripe->fragments->read(fragment_read);
   }
   return !fragment_read.is_waiting();
@@ -880,8 +881,6 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
     if (!f.read_from_writer_called && has_alternates(frag_type)) {
       // don't want any writers while we are evacuating the vector
       if (!stripe->open_write(this, false, 1)) {
-        // Writing still works with directory entries.
-        dir = first_dir      = StripeEngine::entry_of(first_ref);
         Doc       *doc1      = reinterpret_cast<Doc *>(first_buf->data());
         bool const is_loaded = this->load_alternates(write_vector, doc1) == doc1->hlen;
         ink_assert(is_loaded && write_vector->count() > 0);
@@ -894,7 +893,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
           // sometimes the delete fails when there is a race and another read
           // finds that the directory entry has been overwritten
           // (cannot assert on the return value)
-          stripe->directory.remove(&first_key, stripe, &first_dir);
+          stripe->fragments->remove(first_key, first_ref);
         } else {
           buf                  = nullptr;
           fragment_read.status = FragmentStatus::NONE;
@@ -903,11 +902,11 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
           f.evac_vector        = 1;
           f.use_first_key      = 1;
           key                  = first_key;
-          // always use od->first_dir to overwrite a directory.
+          // always use od->first_ref to replace a head.
           // If an evacuation happens while a vector is being updated
-          // the evacuator changes the od->first_dir to the new directory
-          // that it inserted
-          od->first_dir   = first_dir;
+          // the evacuator changes the od->first_ref to the copy
+          // that it published
+          od->first_ref   = first_ref;
           od->writing_vec = true;
 
           earliest_key.clear();
@@ -924,8 +923,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
           if (doc1->total_len > 0) {
             od->move_resident_alt = true;
             od->single_doc_key    = doc1->key;
-            dir_assign(&od->single_doc_dir, &dir);
-            dir_set_tag(&od->single_doc_dir, od->single_doc_key.slice32(2));
+            od->single_doc_ref    = first_ref;
           }
           SET_HANDLER(&CacheVC::openReadVecWrite);
           if ((call_result = do_write_call()) == EVENT_RETURN) {
@@ -981,9 +979,9 @@ CacheVC::openReadVecWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */
       alternate_index = CACHE_ALT_INDEX_DEFAULT;
       f.use_first_key = 0;
       vio.op          = VIO::READ;
-      stripe->directory.overwrite(&first_key, stripe, &dir, &od->first_dir);
+      stripe->fragments->replace(first_key, fragment_write.ref, od->first_ref);
       if (od->move_resident_alt) {
-        stripe->directory.insert(&od->single_doc_key, stripe, &od->single_doc_dir);
+        stripe->fragments->publish(od->single_doc_key, od->single_doc_ref);
       }
       stripe->close_write(this);
       vector.clear();

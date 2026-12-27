@@ -72,7 +72,7 @@ class RamCache;
   note right of aggWrite
     Can be called:
     1. As handler (event system)
-    2. Directly from CacheVC::handleWrite
+    2. Directly from StripeWrite::start
     3. Directly from CacheSync::mainEvent
     4. Directly from aggWriteDone
   end note
@@ -125,7 +125,7 @@ public:
   off_t       prev_recover_pos = 0;
   AIOCallback io;
 
-  Queue<CacheVC, Continuation::Link_link> sync;
+  Queue<StripeWrite, Continuation::Link_link> sync;
 
   Event *trigger = nullptr;
 
@@ -187,28 +187,33 @@ public:
   void set_io_not_in_progress();
 
   int aggWriteDone(int event, Event *e);
-  int aggWrite(int event, void *e);
+  /** Copy what is queued to the write buffer, and write that to disk if there is enough.
+
+      @param[in] event If this is @c EVENT_CALL then the write in @a data is not sent an event when it is copied.
+      @return @c EVENT_RETURN if the write in @a data has been copied.
+   */
+  int aggWrite(int event, void *data);
 
   /**
-   * Copies virtual connection buffers into the aggregate write buffer.
+   * Copies pending fragments into the aggregate write buffer.
    *
    * Pending write data will only be copied while space remains in the aggregate
    * write buffer. The copy will stop at the first pending write that does
    * not fit in the remaining space. Note that the total size of each pending
    * write must not be greater than the total aggregate write buffer size.
    *
-   * After each virtual connection's buffer is successfully copied, it will
-   * receive mutually-exclusive post-handling based on the connection type:
+   * After each fragment is successfully copied, it will receive
+   * mutually-exclusive post-handling based on its type:
    *
-   *     - sync (only if CacheVC::f.use_first_key): inserted into sync queue
+   *     - sync: inserted into sync queue
    *     - evacuator: handler invoked - probably evacuateDocDone
    *     - otherwise: inserted into tocall for handler to be scheduled later
    *
-   * @param tocall Out parameter; a queue of virtual connections with handlers that need to
+   * @param tocall Out parameter; a queue of writes with handlers that need to
    *     invoked at the end of aggWrite.
    * @see aggWrite
    */
-  void aggregate_pending_writes(Queue<CacheVC, Continuation::Link_link> &tocall);
+  void aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &tocall);
   void agg_wrap();
 
   int evacuateWrite(CacheEvacuateDocVC *evacuator, int event, Event *e);
@@ -241,26 +246,24 @@ public:
    */
   StripeSM(CacheDisk *disk, off_t blocks, off_t dir_skip, int avg_obj_size = -1, int fragment_size = -1);
 
-  Queue<CacheVC, Continuation::Link_link> &get_pending_writers();
+  Queue<StripeWrite, Continuation::Link_link> &get_pending_writers();
 
   /**
-   * Add a virtual connection waiting to write to this stripe.
+   * Add a fragment waiting to be written to this stripe.
    *
-   * If vc->f.evac_vector is set, it will be queued before any regular writes.
+   * If it is urgent, it will be queued before any regular writes.
    *
    * This operation may fail for any one of the following reasons:
    *   - The write would overflow the internal aggregation buffer.
-   *   - Adding a Doc to the virtual connection header would exceed the
-   *       maximum fragment size.
-   *   - vc->f.readers is not set (this virtual connection is not an evacuator),
-   *       is full, the writes waiting to be aggregated exceed the maximum
-   *       backlog plus the space in the aggregatation buffer, and the virtual
-   *       connection has a non-zero write length.
+   *   - Adding a Doc to the header would exceed the maximum fragment size.
+   *   - The fragment has data but no readers, and the writes waiting to be
+   *       aggregated exceed the maximum backlog plus the space in the
+   *       aggregatation buffer.
    *
-   * @param vc: The virtual connection.
+   * @param write: The fragment, which is not from an evacuator.
    * @return: Returns true if the operation was successfull, otherwise false.
    */
-  bool add_writer(CacheVC *vc);
+  bool add_writer(StripeWrite *write);
 
   /**
    * Sync the stripe meta data to memory for shutdown.
@@ -274,6 +277,13 @@ public:
    * @param shutdown_thread The EThread to lock the stripe on.
    */
   void shutdown(EThread *shutdown_thread);
+
+  /// How much waits to be copied to the write buffer.
+  int
+  get_bytes_pending_aggregation() const
+  {
+    return this->_write_buffer.get_bytes_pending_aggregation();
+  }
 
   bool
   evac_bucket_valid(off_t bucket) const
@@ -307,9 +317,9 @@ private:
   /// @internal Clears each directory segment that recovery cannot use safely.
   void _clear_corrupt_dir_segments();
 
-  int _agg_copy(CacheVC *vc);
-  int _copy_writer_to_aggregation(CacheVC *vc);
-  int _copy_evacuator_to_aggregation(CacheVC *vc);
+  int _agg_copy(StripeWrite *write);
+  int _copy_writer_to_aggregation(StripeWrite *write);
+  int _copy_evacuator_to_aggregation(StripeWrite *write);
 };
 
 // Global Data
@@ -365,7 +375,7 @@ StripeSM::set_io_not_in_progress()
   io.aiocb.aio_fildes = AIO_NOT_IN_PROGRESS;
 }
 
-inline Queue<CacheVC, Continuation::Link_link> &
+inline Queue<StripeWrite, Continuation::Link_link> &
 StripeSM::get_pending_writers()
 {
   return this->_write_buffer.get_pending_writers();

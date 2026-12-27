@@ -258,8 +258,9 @@ StripeEngine::_can_check(FragmentRead const &read, Search &search) const
     }
     return false;
   }
-  // It needs to be outside the aggregation window to be evacuated as it is read.
-  if (_stripe->dir_agg_valid(&search.dir)) {
+  // For a client it needs to be outside the aggregation window to be evacuated as it is read. A writer replaces it, and must
+  // not lose the alternates that are in it.
+  if (read.is_for_client ? _stripe->dir_agg_valid(&search.dir) : _stripe->dir_valid(&search.dir)) {
     return true;
   }
   // An entry which is no longer valid may have been overwritten.
@@ -301,7 +302,7 @@ StripeEngine::_load_from_memory(FragmentRead &read, Search &search)
     count_hit(cache_rsb.all_mem_misses, vol->vol_rsb.all_mem_misses);
     return false;
   }
-  digest_fragment(_stripe, search.dir, read.key, nbytes, search.buf, read.object_size, true, true);
+  digest_fragment(_stripe, search.dir, read.key, nbytes, search.buf, read.object_size, true, read.is_for_client);
   return true;
 }
 
@@ -321,7 +322,7 @@ StripeEngine::_advance(FragmentRead &read, Search &search)
       if (search.next == Next::LOADED) {
         read.is_from_memory = false;
         if (_stripe->dir_valid(&search.dir)) {
-          digest_fragment(_stripe, search.dir, read.key, search.nbytes, search.buf, read.object_size, false, true);
+          digest_fragment(_stripe, search.dir, read.key, search.nbytes, search.buf, read.object_size, false, read.is_for_client);
         }
         search.next = Next::CHECK;
       } else if (search.next == Next::CORRUPT) {
@@ -441,14 +442,112 @@ StripeEngine::_with_lock(F f)
   }
 }
 
+StripeWrite::StripeWrite(StripeSM *stripe, FragmentWrite *write)
+  : Continuation(write->writer->mutex.get()), write(write), size(stripe->round_to_approx_size(write->doc_size())), _stripe(stripe)
+{
+  dir_clear(&dir);
+  this->setThreadAffinity(write->writer->getThreadAffinity());
+  SET_HANDLER(&StripeWrite::_done);
+}
+
+bool
+StripeWrite::start()
+{
+  STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+  if (!lock.is_locked()) {
+    count_stripe_lock_contention(_stripe);
+    SET_HANDLER(&StripeWrite::_retry);
+    this_ethread()->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
+    return false;
+  }
+  SET_HANDLER(&StripeWrite::_done);
+  if (!_stripe->add_writer(this)) {
+    count_hit(cache_rsb.write_backlog_failure, _stripe->cache_vol->vol_rsb.write_backlog_failure);
+    return true;
+  }
+  return !_stripe->is_io_in_progress() && _stripe->aggWrite(EVENT_CALL, this) == EVENT_RETURN;
+}
+
 void
+StripeWrite::answer()
+{
+  write->pending = nullptr;
+  write->status  = is_copied ? StoreStatus::STORED : StoreStatus::FAILED;
+  write->ref     = is_copied ? StripeEngine::ref_to(dir) : FragmentRef{};
+}
+
+int
+StripeWrite::_retry(int event, void *data)
+{
+  return this->start() ? this->_done(event, data) : EVENT_CONT;
+}
+
+int
+StripeWrite::_done(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+{
+  // Only now, with the lock of the writer, so that it does not see an answer before it is told.
+  Continuation *writer = write->writer;
+  this->answer();
+  delete this;
+  return writer->handleEvent(FRAGMENT_EVENT_STORED, nullptr);
+}
+
+bool
+StripeEngine::store(FragmentWrite &write)
+{
+  auto *stripe_write = new StripeWrite(_stripe, &write);
+  write.pending      = stripe_write;
+  write.status       = StoreStatus::WAITING;
+  if (!stripe_write->start()) {
+    return false;
+  }
+  stripe_write->answer();
+  delete stripe_write;
+  return true;
+}
+
+void
+StripeEngine::publish(CacheKey const &key, FragmentRef ref, FragmentRef old)
+{
+  Dir const dir = entry_of(ref);
+  if (old) {
+    Dir const old_dir = entry_of(old);
+    _stripe->directory.overwrite(&key, _stripe, &dir, &old_dir, false);
+  } else if (_stripe->dir_valid(&dir)) {
+    _stripe->directory.insert(&key, _stripe, &dir);
+  }
+}
+
+bool
+StripeEngine::replace(CacheKey const &key, FragmentRef ref, FragmentRef old)
+{
+  Dir const dir     = entry_of(ref);
+  Dir const old_dir = entry_of(old);
+  return _stripe->directory.overwrite(&key, _stripe, &dir, &old_dir) != 0;
+}
+
+bool
+StripeEngine::is_behind() const
+{
+  return _stripe->get_bytes_pending_aggregation() > cache_config_agg_write_backlog;
+}
+
+bool
 StripeEngine::remove(CacheKey const &key, FragmentRef ref)
 {
-  this->_with_lock([this, key, dir = entry_of(ref)]() mutable {
+  Dir const dir = entry_of(ref);
+  {
+    STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+    if (lock.is_locked()) {
+      return _stripe->directory.remove(&key, _stripe, &dir) != 0;
+    }
+  }
+  this->_with_lock([this, key, dir] {
     if (!_stripe->directory.remove(&key, _stripe, &dir)) {
       Dbg(dbg_ctl_cache_read, "the entry for %X had already moved or gone", key.slice32(0));
     }
   });
+  return true;
 }
 
 void

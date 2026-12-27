@@ -771,7 +771,6 @@ TEST_CASE("An entry inserted after the shutdown snapshot does not survive the ne
     writer.first_key = key;
     writer.set_test_data("yay", 4);
     writer.set_write_len(4);
-    writer.set_agg_len(stripe.round_to_approx_size(writer.write_len + writer.header_len + writer.frag_len));
 
     // Writers try-lock the stripe and retry on a miss.
     {
@@ -779,13 +778,13 @@ TEST_CASE("An entry inserted after the shutdown snapshot does not survive the ne
       CHECK_FALSE(lock.is_locked());
       // If admitted anyway, finish the write so Step 3 shows the entry it leaves.
       if (lock.is_locked()) {
-        stripe.add_writer(&writer);
+        stripe.add_writer(writer.make_write(&stripe));
         stripe.aggWrite(EVENT_NONE, nullptr);
         writer.wait_for_callback();
         REQUIRE(stripe.get_agg_buf_pos() > 0);
 
         // The writer's callback inserts once its Doc is in the buffer, with no AIO issued yet.
-        REQUIRE(stripe.directory.insert(&key, &stripe, &writer.dir) == 1);
+        stripe.fragments->publish(key, writer.fragment_write.ref);
         REQUIRE(count_unflushed_entries(stripe) == 1);
       }
     }

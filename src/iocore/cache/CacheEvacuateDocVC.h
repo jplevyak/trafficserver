@@ -46,6 +46,8 @@ class CacheEvacuateDocVC : public CacheVC
 public:
   int evacuateDocDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */);
   int evacuateReadHead(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */);
+
+  StripeWrite stripe_write; ///< Puts the copy in the write buffer.
 };
 
 extern ClassAllocator<CacheEvacuateDocVC, false> cacheEvacuateDocVConnectionAllocator;

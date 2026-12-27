@@ -29,7 +29,9 @@
 
 #include <cstdint>
 
+struct CacheAlternateVector;
 class Continuation;
+struct Doc;
 
 /** Names one stored version of a fragment. Only the engine that made it knows what is in it.
 
@@ -66,9 +68,10 @@ struct FragmentRead {
   /// @name Asked by the reader
   /// @{
   CacheKey      key;
-  FragmentKind  kind        = FragmentKind::HEAD;
-  uint64_t      object_size = 0;       ///< If it is known. Large objects are not kept in memory.
-  Continuation *reader      = nullptr; ///< Is sent @c FRAGMENT_EVENT_READ, unless it was done at once. The caller holds its lock.
+  FragmentKind  kind          = FragmentKind::HEAD;
+  uint64_t      object_size   = 0;       ///< If it is known. Large objects are not kept in memory.
+  bool          is_for_client = true;    ///< So it may be asked for again, and is worth keeping in memory.
+  Continuation *reader        = nullptr; ///< Is sent @c FRAGMENT_EVENT_READ, unless it was done at once. The caller holds its lock.
   /// @}
 
   /// @name Answered by the engine
@@ -91,14 +94,65 @@ struct FragmentRead {
   }
 };
 
-constexpr int FRAGMENT_EVENT_READ = AIO_EVENT_DONE;
+enum class StoreStatus {
+  NONE,    ///< Not asked for yet.
+  WAITING, ///< The engine will call the writer.
+  STORED,
+  FAILED,
+};
+
+/** A request to store a fragment, and what came of it.
+
+    It belongs to the writer, which must keep it, and all that it points to, as it is until it is done. It cannot be cancelled.
+ */
+struct FragmentWrite {
+  /// @name Asked by the writer
+  /// @{
+  CacheKey                    object_key; ///< What the head of the object is stored by.
+  CacheKey                    key;        ///< Of the data in the fragment. In a head this is not what it is stored by.
+  FragmentKind                kind        = FragmentKind::HEAD;
+  CacheFragType               type        = CACHE_FRAG_TYPE_NONE;
+  CacheAlternateVector const *alternates  = nullptr; ///< For a head that has them, otherwise @c header is used.
+  void const                 *header      = nullptr;
+  uint32_t                    header_size = 0; ///< Of @c alternates or @c header.
+  Ptr<IOBufferBlock>          data;
+  int64_t                     data_offset = 0; ///< Where to start in @c data.
+  uint32_t                    data_size   = 0;
+  uint64_t                    object_size = 0;       ///< As far as it is known.
+  uint32_t                    pin_time    = 0;       ///< How many seconds the object has to be kept for, or 0.
+  bool                        is_urgent   = false;   ///< Goes before others that wait.
+  bool                        is_synced   = false;   ///< Is not done until a crash could not lose it.
+  bool                        has_readers = false;   ///< Someone waits for the data, so it is not refused for being too much.
+  Continuation               *writer      = nullptr; ///< Is sent @c FRAGMENT_EVENT_STORED, unless it was done at once.
+  /// @}
+
+  /// @name Answered by the engine
+  /// @{
+  StoreStatus status = StoreStatus::NONE;
+  FragmentRef ref;
+  /// @}
+
+  void *pending = nullptr; ///< For the engine, while it is waiting.
+
+  /// The size of the Doc for this.
+  uint32_t doc_size() const;
+
+  /// Make the Doc for this in @a doc, which has room for doc_size() bytes. What only the engine knows is left clear.
+  void copy_to(Doc *doc) const;
+};
+
+constexpr int FRAGMENT_EVENT_READ   = AIO_EVENT_DONE;
+constexpr int FRAGMENT_EVENT_STORED = AIO_EVENT_DONE;
 
 /** Stores fragments, each by a key.
+
+    Writing takes two steps. A fragment is first stored, which gives a ref to it, and is found by a key only once it is
+    published. So the head of an object changes in one step, and one fragment can be published for two keys.
 
     It knows nothing of the writers of an object or of what the alternates are for. So a reader that can also read from a writer
     looks for that first and only then here. A writer has to store what it wrote before it leaves, so one or the other finds it.
 
-    None of these need a lock other than that of the reader.
+    Reads need no lock other than that of the reader. Those that change what is stored for a key say what they need.
  */
 class FragmentEngine
 {
@@ -123,8 +177,34 @@ public:
    */
   virtual void cancel(FragmentRead &read) = 0;
 
-  /// Remove a fragment, if @a ref is still what is stored for @a key. This can be done later.
-  virtual void remove(CacheKey const &key, FragmentRef ref) = 0;
+  /** Store a fragment. The caller holds the lock of the writer.
+
+      @return @c false if this will call the writer when it is done, and @c true if it is already.
+   */
+  virtual bool store(FragmentWrite &write) = 0;
+
+  /** Have @a ref found by @a key, instead of @a old if that is still there.
+
+      The caller has the lock of the open directory. This is done at once, so that the writer can leave after it.
+   */
+  virtual void publish(CacheKey const &key, FragmentRef ref, FragmentRef old = {}) = 0;
+
+  /** The same, but only if @a old is still there.
+
+      @return Whether it was.
+   */
+  virtual bool replace(CacheKey const &key, FragmentRef ref, FragmentRef old) = 0;
+
+  /// Whether so much waits to be stored that no more should be started. The caller has the lock of the open directory.
+  virtual bool is_behind() const = 0;
+
+  /** Remove a fragment, if @a ref is still what is stored for @a key.
+
+      This can be done later, but not if the caller has the lock of the open directory.
+
+      @return @c false if it is known not to be there any more.
+   */
+  virtual bool remove(CacheKey const &key, FragmentRef ref) = 0;
 
   /// Store a fragment again if it would be lost soon. This can be done later.
   virtual void keep(FragmentRef ref) = 0;

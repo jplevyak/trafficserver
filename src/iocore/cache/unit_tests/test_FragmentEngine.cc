@@ -71,6 +71,11 @@ public:
   bool
   read(FragmentRead &read) override
   {
+    // Others can join a writer once it has left the lock, and must not change the vector before it is loaded.
+    if (auto const *vc = static_cast<CacheVC const *>(read.reader);
+        vc->op_type == static_cast<int>(CacheOpType::Write) && !vc->f.overwrite) {
+      CHECK(vc->od->reading_vec);
+    }
     if (on_read) {
       std::exchange(on_read, nullptr)();
     }
@@ -102,13 +107,61 @@ public:
     read.status = FragmentStatus::NONE;
   }
 
+  bool
+  store(FragmentWrite &write) override
+  {
+    if (answers == Answers::AT_ONCE) {
+      _answer(write);
+      return true;
+    }
+    auto *wait    = new WriteWait(*this, write);
+    write.pending = wait;
+    write.status  = StoreStatus::WAITING;
+    this_ethread()->schedule_imm(wait);
+    return false;
+  }
+
   void
+  publish(CacheKey const &key, FragmentRef ref, FragmentRef old) override
+  {
+    CHECK(_stored.contains(ref.words[0]));
+    if (old) {
+      CHECK(published(key) == old);
+    } else {
+      CHECK(!published(key));
+    }
+    _published[_id(key)] = ref;
+    publishes.push_back(key);
+  }
+
+  bool
+  replace(CacheKey const &key, FragmentRef ref, FragmentRef old) override
+  {
+    if (published(key) != old) {
+      return false;
+    }
+    _published[_id(key)] = ref;
+    ++replaced;
+    return true;
+  }
+
+  bool
+  is_behind() const override
+  {
+    return false;
+  }
+
+  bool
   remove(CacheKey const &key, FragmentRef ref) override
   {
-    auto const spot = _fragments.find(_id(key));
-    REQUIRE(spot != _fragments.end());
-    CHECK(spot->second.ref == ref);
+    if (published(key) != ref) {
+      return false;
+    }
     ++removed;
+    if (!is_keeping_all) {
+      _published.erase(_id(key));
+    }
+    return true;
   }
 
   void
@@ -125,26 +178,51 @@ public:
     --held;
   }
 
-  void
-  store(CacheKey const &key, Ptr<IOBufferData> const &buf)
+  /// What is found by a key, if anything.
+  FragmentRef
+  published(CacheKey const &key) const
   {
-    _fragments[_id(key)] = {buf, {{_fragments.size() + 1, 0}}};
+    auto const spot = _published.find(_id(key));
+    return spot == _published.end() ? FragmentRef{} : spot->second;
+  }
+
+  /// Lose a fragment, as a stripe does when it is overwritten.
+  void
+  lose(CacheKey const &key)
+  {
+    REQUIRE(_published.erase(_id(key)) == 1);
+  }
+
+  size_t
+  n_published() const
+  {
+    return _published.size();
+  }
+
+  /// Get the alternates in the head that is found by @a key.
+  void
+  get_alternates(CacheKey const &key, CacheAlternateVector &alternates) const
+  {
+    Ptr<IOBufferData> const &buf = _stored.at(published(key).words[0]);
+    Doc                     *doc = reinterpret_cast<Doc *>(buf->data());
+    REQUIRE(alternates.attach(*alternate_codec(doc->doc_type), doc->hdr(), doc->hlen, buf.get()) == doc->hlen);
   }
 
   Answers               answers     = Answers::AT_ONCE;
   bool                  is_expiring = false;
-  CacheKey              missing; ///< Is not found, though it is there.
-  std::function<void()> on_read; ///< Is called once, before the next read is answered.
-  int                   held      = 0;
-  int                   kept      = 0;
-  int                   removed   = 0;
-  int                   cancelled = 0;
+  CacheKey              missing;                ///< Is not found, though it is there.
+  std::function<void()> on_read;                ///< Is called once, before the next read is answered.
+  std::vector<CacheKey> publishes;              ///< The keys that something was published by, in order.
+  int                   failing_store  = 0;     ///< Which store fails, counted from 1.
+  bool                  is_keeping_all = false; ///< Whether what is removed is still found.
+  int                   replaced       = 0;
+  int                   writer_reads   = 0; ///< That are not for a client.
+  int                   held           = 0;
+  int                   kept           = 0;
+  int                   removed        = 0;
+  int                   cancelled      = 0;
 
 private:
-  struct Fragment {
-    Ptr<IOBufferData> buf;
-    FragmentRef       ref;
-  };
   using Id = std::pair<uint64_t, uint64_t>;
 
   struct Wait : public Continuation {
@@ -170,6 +248,27 @@ private:
     FragmentRead &_read;
   };
 
+  struct WriteWait : public Continuation {
+    WriteWait(MemoryEngine &engine, FragmentWrite &write) : Continuation(write.writer->mutex.get()), _engine(engine), _write(write)
+    {
+      SET_HANDLER(&WriteWait::done);
+    }
+
+    int
+    done(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+    {
+      Continuation *writer = _write.writer;
+      _write.pending       = nullptr;
+      _engine._answer(_write);
+      delete this;
+      return writer->handleEvent(FRAGMENT_EVENT_STORED, nullptr);
+    }
+
+  private:
+    MemoryEngine  &_engine;
+    FragmentWrite &_write;
+  };
+
   static Id
   _id(CacheKey const &key)
   {
@@ -179,32 +278,56 @@ private:
   void
   _answer(FragmentRead &read)
   {
-    auto const spot = _fragments.find(_id(read.key));
-    if (spot == _fragments.end() || read.key == missing) {
+    if (!read.is_for_client) {
+      ++writer_reads;
+    }
+    FragmentRef const ref = published(read.key);
+    if (!ref || read.key == missing) {
       read.status = FragmentStatus::ABSENT;
       return;
     }
     read.status      = FragmentStatus::FOUND;
-    read.buf         = spot->second.buf;
-    read.ref         = spot->second.ref;
+    read.buf         = _stored.at(ref.words[0]);
+    read.ref         = ref;
     read.is_expiring = is_expiring;
     if (read.kind == FragmentKind::EARLIEST) {
       ++held;
     }
   }
 
-  std::map<Id, Fragment> _fragments;
+  void
+  _answer(FragmentWrite &write)
+  {
+    if (failing_store && --failing_store == 0) {
+      write.status = StoreStatus::FAILED;
+      return;
+    }
+    Ptr<IOBufferData> buf = make_ptr(new_IOBufferData(iobuffer_size_to_index(write.doc_size(), MAX_BUFFER_SIZE_INDEX), MEMALIGNED));
+    Doc              *doc = reinterpret_cast<Doc *>(buf->data());
+    write.copy_to(doc);
+    REQUIRE((!doc->hlen || CacheVC::unmarshal_alternates(doc, buf)));
+    write.ref = {
+      {_stored.size() + 1, 0}
+    };
+    write.status                = StoreStatus::STORED;
+    _stored[write.ref.words[0]] = buf;
+  }
+
+  std::map<uint64_t, Ptr<IOBufferData>> _stored;
+  std::map<Id, FragmentRef>             _published;
 };
 
-/// An object that is written to the cache, and then copied from its stripe to a MemoryEngine.
+/// One alternate of an object, and what writes it.
 class Object : public Continuation
 {
 public:
-  Object(char const *url, int64_t size) : Continuation(new_ProxyMutex()), size(size), _data(new_MIOBuffer(BUFFER_SIZE_INDEX_32K))
+  Object(char const *url, int64_t size, char const *content_type = "text/html;charset=utf-8")
+    : Continuation(new_ProxyMutex()), size(size), limit(size)
   {
     info.create();
-    build_hdrs(info, url);
+    build_hdrs(info, url, content_type);
     key = generate_key(info);
+    SET_HANDLER(&Object::write_next);
   }
   ~Object() override
   {
@@ -214,78 +337,75 @@ public:
 
   /// Write the object. All the data of a small one is there from the start, so that it is stored in the head.
   void
-  write()
+  write(CacheAlternateWrite const &how = CacheAlternateWrite::add())
   {
     SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
+    free_MIOBuffer(_data);
+    _data        = new_MIOBuffer(BUFFER_SIZE_INDEX_32K);
     _data_reader = _data->alloc_reader();
+    _n_filled    = 0;
+    _vio         = nullptr;
+    last_event   = 0;
     _fill();
-    SET_HANDLER(&Object::write_next);
-    cacheProcessor.open_write(this, &key, CacheAlternateWrite::add());
+    cacheProcessor.open_write(this, &key, how);
+  }
+
+  /// Change only the headers of an alternate, or remove it.
+  void
+  update(CacheAlternate const &alternate, bool is_removed)
+  {
+    _is_update  = true;
+    _is_removed = is_removed;
+    write(CacheAlternateWrite::update(alternate));
+  }
+
+  /// Let the writer have the rest of the data.
+  void
+  resume()
+  {
+    SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
+    limit = size;
+    _fill();
+    _vio->reenable();
   }
 
   int
   write_next(int event, void *data)
   {
-    if (event == CACHE_EVENT_OPEN_WRITE) {
+    switch (event) {
+    case CACHE_EVENT_OPEN_WRITE:
       _vc = static_cast<CacheVConnection *>(data);
-      HTTPInfo stored; // The cache takes this over.
-      stored.copy(&info);
-      cache_set_http_info(_vc, &stored);
-      _vio = _vc->do_io_write(this, size, _data_reader);
-    } else if (event == VC_EVENT_WRITE_COMPLETE) {
-      _vc->do_io_close();
-      is_written = true;
-    } else {
-      REQUIRE(event == VC_EVENT_WRITE_READY);
-      _fill();
-      _vio->reenable();
+      if (!_is_removed) {
+        HTTPInfo stored; // The cache takes this over.
+        stored.copy(&info);
+        cache_set_http_info(_vc, &stored);
+      }
+      if (!_is_update) {
+        _vio = _vc->do_io_write(this, size, _data_reader);
+        return EVENT_CONT;
+      }
+      _is_update = _is_removed = false;
+      break;
+    case VC_EVENT_WRITE_READY:
+      if (_fill()) {
+        _vio->reenable();
+      }
+      return EVENT_CONT;
+    default:
+      break;
     }
-    return EVENT_CONT;
+    last_event = event;
+    if (_vc) {
+      std::exchange(_vc, nullptr)->do_io_close(event == VC_EVENT_ERROR ? EINVAL : -1);
+    }
+    return EVENT_DONE;
   }
 
-  /// Copy the fragments, starting with the head. The caller holds the lock of this.
-  void
-  copy_to(MemoryEngine &engine)
+  /// Whether what was started is done, and the cache too.
+  bool
+  is_done() const
   {
-    _engine      = &engine;
-    _read.reader = this;
-    _read.key    = key.hash;
-    SET_HANDLER(&Object::copy_next);
-    if (stripe()->stripe_engine.read(_read)) {
-      copy_next(FRAGMENT_EVENT_READ, nullptr);
-    }
-  }
-
-  int
-  copy_next(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
-  {
-    do {
-      if (_read.status == FragmentStatus::ABSENT) {
-        is_copied = true;
-        return EVENT_DONE;
-      }
-      REQUIRE(_read.status == FragmentStatus::FOUND);
-      Doc *doc = reinterpret_cast<Doc *>(_read.buf->data());
-      _engine->store(_read.key, _read.buf);
-      fragments.push_back(_read.key);
-      CacheKey next;
-      if (_read.kind == FragmentKind::HEAD) {
-        CacheAlternateVector alternates;
-        REQUIRE(alternates.attach(*alternate_codec(doc->doc_type), doc->hdr(), doc->hlen, _read.buf.get()) == doc->hlen);
-        next = alternates.get(0)->object_key();
-        if (next == doc->key) {
-          is_copied = true;
-          return EVENT_DONE;
-        }
-      } else {
-        next_CacheKey(&next, &_read.key);
-      }
-      _read        = FragmentRead();
-      _read.key    = next;
-      _read.kind   = FragmentKind::BODY;
-      _read.reader = this;
-    } while (stripe()->stripe_engine.read(_read));
-    return EVENT_CONT;
+    return last_event != 0 && !stripe()->open_dir.may_be_open(key.hash);
   }
 
   StripeSM *
@@ -295,26 +415,44 @@ public:
   }
 
   int64_t               size;
+  int64_t               limit; ///< How much of the data the writer gets for now.
   HTTPInfo              info;
   HttpCacheKey          key;
-  std::vector<CacheKey> fragments; ///< The keys, in order.
-  bool                  is_written = false;
-  bool                  is_copied  = false;
+  std::vector<CacheKey> fragments;      ///< The keys, in order.
+  int                   last_event = 0; ///< What ended the write.
 
 private:
-  void
+  bool
   _fill()
   {
-    _n_filled += _data->write(GLOBAL_DATA + _n_filled, std::min(size - _n_filled, WRITE_SIZE));
+    int64_t const n  = _data->write(GLOBAL_DATA + _n_filled, std::min(limit - _n_filled, WRITE_SIZE));
+    _n_filled       += n;
+    return n > 0;
   }
 
-  int64_t           _n_filled = 0;
-  MIOBuffer        *_data;
+  int64_t           _n_filled    = 0;
+  MIOBuffer        *_data        = new_MIOBuffer(BUFFER_SIZE_INDEX_32K);
   IOBufferReader   *_data_reader = nullptr;
   CacheVConnection *_vc          = nullptr;
   VIO              *_vio         = nullptr;
-  MemoryEngine     *_engine      = nullptr;
-  FragmentRead      _read;
+  bool              _is_update   = false;
+  bool              _is_removed  = false;
+};
+
+/// Removes an object.
+class Remover : public Continuation
+{
+public:
+  explicit Remover(ProxyMutex *mutex) : Continuation(mutex) { SET_HANDLER(&Remover::handle); }
+
+  int
+  handle(int event, void * /* data ATS_UNUSED */)
+  {
+    last_event = event;
+    return EVENT_DONE;
+  }
+
+  int last_event = 0;
 };
 
 /// Reads an object and compares it to what was written.
@@ -412,6 +550,7 @@ constexpr int  EARLIEST     = 1;
 constexpr int  LATER_ONE    = 2;
 constexpr bool IS_EXPIRING  = true;
 constexpr bool NOT_EXPIRING = false;
+constexpr bool IS_REMOVED   = true;
 
 using Answers = MemoryEngine::Answers;
 
@@ -427,17 +566,17 @@ struct Case {
 };
 
 constexpr Case CASES[] = {
-  {"small",                           SMALL, Answers::AT_ONCE, NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
-  {"small, later",                    SMALL, Answers::LATER,   NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
-  {"large",                           LARGE, Answers::AT_ONCE, NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
-  {"large, later",                    LARGE, Answers::LATER,   NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
-  {"small, to be kept",               SMALL, Answers::AT_ONCE, NONE,      IS_EXPIRING,  VC_EVENT_READ_COMPLETE,       1, 0},
-  {"large, to be kept",               LARGE, Answers::LATER,   NONE,      IS_EXPIRING,  VC_EVENT_READ_COMPLETE,       2, 0},
-  {"no head, though a stripe has it", LARGE, Answers::AT_ONCE, HEAD,      NOT_EXPIRING, CACHE_EVENT_OPEN_READ_FAILED, 0, 0},
-  {"no head, later",                  SMALL, Answers::LATER,   HEAD,      NOT_EXPIRING, CACHE_EVENT_OPEN_READ_FAILED, 0, 0},
-  {"no earliest fragment",            LARGE, Answers::AT_ONCE, EARLIEST,  NOT_EXPIRING, CACHE_EVENT_OPEN_READ_FAILED, 0, 0},
-  {"no later fragment",               LARGE, Answers::AT_ONCE, LATER_ONE, NOT_EXPIRING, VC_EVENT_ERROR,               0, 1},
-  {"no later fragment, later",        LARGE, Answers::LATER,   LATER_ONE, NOT_EXPIRING, VC_EVENT_ERROR,               0, 1},
+  {"small",                    SMALL, Answers::AT_ONCE, NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
+  {"small, later",             SMALL, Answers::LATER,   NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
+  {"large",                    LARGE, Answers::AT_ONCE, NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
+  {"large, later",             LARGE, Answers::LATER,   NONE,      NOT_EXPIRING, VC_EVENT_READ_COMPLETE,       0, 0},
+  {"small, to be kept",        SMALL, Answers::AT_ONCE, NONE,      IS_EXPIRING,  VC_EVENT_READ_COMPLETE,       1, 0},
+  {"large, to be kept",        LARGE, Answers::LATER,   NONE,      IS_EXPIRING,  VC_EVENT_READ_COMPLETE,       2, 0},
+  {"no head",                  LARGE, Answers::AT_ONCE, HEAD,      NOT_EXPIRING, CACHE_EVENT_OPEN_READ_FAILED, 0, 0},
+  {"no head, later",           SMALL, Answers::LATER,   HEAD,      NOT_EXPIRING, CACHE_EVENT_OPEN_READ_FAILED, 0, 0},
+  {"no earliest fragment",     LARGE, Answers::AT_ONCE, EARLIEST,  NOT_EXPIRING, CACHE_EVENT_OPEN_READ_FAILED, 0, 1},
+  {"no later fragment",        LARGE, Answers::AT_ONCE, LATER_ONE, NOT_EXPIRING, VC_EVENT_ERROR,               0, 1},
+  {"no later fragment, later", LARGE, Answers::LATER,   LATER_ONE, NOT_EXPIRING, VC_EVENT_ERROR,               0, 1},
 };
 
 /// Runs steps in order. Each is repeated until it returns @c true.
@@ -447,27 +586,23 @@ public:
   int
   cache_init_success_callback(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */) override
   {
+    for (int i = 0; i < gnstripes; ++i) {
+      gstripes[i]->fragments = &_engine;
+    }
     for (Object *object : {&_small, &_large}) {
-      _then([=] { return object->write(), true; });
-      _then([=] { return object->is_written; });
+      _write(*object);
       _then([=, this] {
-        SCOPED_MUTEX_LOCK(lock, object->mutex, this_ethread());
-        SCOPED_MUTEX_LOCK(stripe_lock, object->stripe()->mutex, this_ethread());
-        if (object->stripe()->open_read(&object->key.hash)) {
-          return false;
-        }
-        object->copy_to(_engine);
+        // The head is what is published last.
+        std::rotate(_engine.publishes.begin(), _engine.publishes.end() - 1, _engine.publishes.end());
+        object->fragments = std::exchange(_engine.publishes, {});
+        CHECK(object->fragments[HEAD] == object->key.hash);
         return true;
       });
-      _then([=] { return object->is_copied; });
     }
     _then([this] {
       REQUIRE(_small.fragments.size() == 1);
       REQUIRE(_large.fragments.size() >= 4);
-      // The entries in the stripe stay, so only the engine can account for what is not found.
-      for (int i = 0; i < gnstripes; ++i) {
-        gstripes[i]->fragments = &_engine;
-      }
+      _engine.is_keeping_all = true;
       return true;
     });
     for (Case const &test : CASES) {
@@ -476,6 +611,24 @@ public:
     _add_close_while_waiting();
     _add_cancel_while_waiting();
     _add_new_writer();
+
+    _then([this] { return _engine.is_keeping_all = false, true; });
+    for (Answers answers : {Answers::AT_ONCE, Answers::LATER}) {
+      _add_alternates(answers);
+      _add_remove(answers);
+      _add_failing_store(answers, 1);
+      _add_failing_store(answers, 2);
+      _add_read_while_writer(answers);
+    }
+    _then([] {
+      // Nothing went to the stripes.
+      for (int i = 0; i < gnstripes; ++i) {
+        SCOPED_MUTEX_LOCK(lock, gstripes[i]->mutex, this_ethread());
+        CHECK(gstripes[i]->directory.entries_used() == 0);
+        CHECK(gstripes[i]->get_agg_buf_pos() == 0);
+      }
+      return true;
+    });
 
     SET_HANDLER(&Script::run);
     this_ethread()->schedule_imm(this);
@@ -510,13 +663,208 @@ private:
     _steps.push_back(std::move(step));
   }
 
+  /// Write an object, which succeeds.
+  void
+  _write(Object &object)
+  {
+    _then([&object] { return object.write(), true; });
+    _then([&object] { return object.is_done(); });
+    _then([&object] {
+      CHECK(object.last_event == VC_EVENT_WRITE_COMPLETE);
+      return true;
+    });
+  }
+
+  /// Read an object, for which the last event is to be @a last_event.
+  void
+  _read(Object &object, int last_event)
+  {
+    _then([&, this] {
+      _reader = std::make_unique<Reader>(this->mutex.get(), object);
+      _reader->start();
+      return true;
+    });
+    _then([this] { return _reader->last_event != 0; });
+    _then([&object, this, last_event] {
+      CHECK(_reader->last_event == last_event);
+      CHECK(_reader->n_read == (last_event == VC_EVENT_READ_COMPLETE ? object.size : 0));
+      CHECK(_engine.held == 0);
+      return true;
+    });
+  }
+
+  /// Change an alternate of @c _html.
+  void
+  _update(int index, bool is_removed)
+  {
+    _then([=, this] {
+      CacheAlternateVector alternates;
+      _engine.get_alternates(_html.key.hash, alternates);
+      _html.update(*alternates.get(index), is_removed);
+      return true;
+    });
+    _then([this] { return _html.is_done(); });
+  }
+
+  int
+  _count_alternates()
+  {
+    CacheAlternateVector alternates;
+    _engine.get_alternates(_html.key.hash, alternates);
+    return alternates.count();
+  }
+
+  /// Alternates that are added, changed, lost and removed leave the other as it was.
+  void
+  _add_alternates(Answers answers)
+  {
+    static int rewrite_max_size;
+    _then([=, this] {
+      _reset(answers);
+      rewrite_max_size = std::exchange(cache_config_alt_rewrite_max_size, 0); // So the first body stays where it is.
+      _n_published     = _engine.n_published();
+      return true;
+    });
+    _write(_html);
+    _then([this] {
+      CHECK(_engine.n_published() == _n_published + 1);
+      _html_ref = _engine.published(_html.key.hash);
+      return true;
+    });
+    _write(_image);
+    _then([this] {
+      CHECK(_engine.writer_reads == 2);
+      REQUIRE(_count_alternates() == 2);
+      CacheAlternateVector alternates;
+      _engine.get_alternates(_html.key.hash, alternates);
+      CHECK(_engine.published(_html.key.hash) != _html_ref);
+      CHECK(_engine.published(alternates.get(0)->object_key()) == _html_ref);
+      _image_key = alternates.get(1)->object_key();
+      return true;
+    });
+    _read(_html, VC_EVENT_READ_COMPLETE);
+    _read(_image, VC_EVENT_READ_COMPLETE);
+    _then([this] {
+      CHECK(_engine.writer_reads == 2);
+      return true;
+    });
+
+    _update(0, !IS_REMOVED);
+    _then([this] {
+      CHECK(_count_alternates() == 2);
+      return true;
+    });
+    _read(_html, VC_EVENT_READ_COMPLETE);
+    _read(_image, VC_EVENT_READ_COMPLETE);
+
+    _then([this] { return _engine.lose(_image_key), true; });
+    _read(_image, CACHE_EVENT_OPEN_READ_FAILED);
+    _then([this] {
+      CHECK(_engine.replaced == 1);
+      CHECK(_count_alternates() == 1);
+      return true;
+    });
+    _read(_html, VC_EVENT_READ_COMPLETE);
+
+    _update(0, IS_REMOVED);
+    _then([this] {
+      CHECK(!_engine.published(_html.key.hash));
+      cache_config_alt_rewrite_max_size = rewrite_max_size;
+      return true;
+    });
+    _read(_html, CACHE_EVENT_OPEN_READ_FAILED);
+  }
+
+  void
+  _add_remove(Answers answers)
+  {
+    for (int event : {CACHE_EVENT_REMOVE, CACHE_EVENT_REMOVE_FAILED}) {
+      if (event == CACHE_EVENT_REMOVE) {
+        _then([=, this] { return _reset(answers), true; });
+        _write(_html);
+      }
+      _then([this] {
+        _remover = std::make_unique<Remover>(this->mutex.get());
+        cacheProcessor.remove(_remover.get(), &_html.key);
+        return true;
+      });
+      _then([this] { return _remover->last_event != 0; });
+      _then([=, this] {
+        CHECK(_remover->last_event == event);
+        CHECK(!_engine.published(_html.key.hash));
+        CHECK(!_html.stripe()->open_dir.may_be_open(_html.key.hash));
+        return true;
+      });
+    }
+  }
+
+  /// A write that fails is not found, and neither is the start of its body.
+  void
+  _add_failing_store(Answers answers, int which)
+  {
+    _then([=, this] {
+      _reset(answers);
+      _engine.failing_store = which;
+      _n_published          = _engine.n_published();
+      _image.write();
+      return true;
+    });
+    _then([this] { return _image.is_done(); });
+    _then([this] {
+      CHECK(_image.last_event == VC_EVENT_ERROR);
+      CHECK(_engine.failing_store == 0);
+      CHECK(_engine.n_published() == _n_published);
+      return true;
+    });
+  }
+
+  /// A reader gets what is stored while the writer is not done.
+  void
+  _add_read_while_writer(Answers answers)
+  {
+    static int is_enabled;
+    _then([=, this] {
+      _reset(answers);
+      _engine.publishes.clear();
+      is_enabled   = std::exchange(cache_config_read_while_writer, 1);
+      _image.limit = LARGE / 2;
+      _image.write();
+      return true;
+    });
+    _then([this] { return !_engine.publishes.empty(); });
+    _then([this] {
+      _reader = std::make_unique<Reader>(this->mutex.get(), _image);
+      _reader->start();
+      return true;
+    });
+    _then([this] { return _reader->n_read > 0; });
+    _then([this] {
+      CHECK(_reader->found_writer);
+      CHECK(_reader->last_event == 0);
+      CHECK(!_engine.published(_image.key.hash));
+      _image.resume();
+      return true;
+    });
+    _then([this] { return _reader->last_event != 0 && _image.is_done(); });
+    _then([this] {
+      CHECK(_reader->last_event == VC_EVENT_READ_COMPLETE);
+      CHECK(_reader->n_read == LARGE);
+      CHECK(_engine.held == 0);
+      cache_config_read_while_writer = is_enabled;
+      _remover                       = std::make_unique<Remover>(this->mutex.get());
+      cacheProcessor.remove(_remover.get(), &_image.key);
+      return true;
+    });
+    _then([this] { return _remover->last_event != 0; });
+  }
+
   void
   _reset(Answers answers)
   {
     _engine.answers     = answers;
     _engine.is_expiring = false;
     _engine.missing     = CacheKey{};
-    _engine.kept = _engine.removed = _engine.cancelled = 0;
+    _engine.kept = _engine.removed = _engine.cancelled = _engine.replaced = _engine.writer_reads = 0;
   }
 
   void
@@ -630,7 +978,13 @@ private:
   MemoryEngine                      _engine;
   Object                            _small{"http://engine.example.com/small", SMALL};
   Object                            _large{"http://engine.example.com/large", LARGE};
+  Object                            _html{"http://engine.example.com/two", SMALL};
+  Object                            _image{"http://engine.example.com/two", LARGE, "image/jpeg"};
+  FragmentRef                       _html_ref; ///< The head when only @c _html was written.
+  CacheKey                          _image_key;
+  size_t                            _n_published = 0;
   std::unique_ptr<Reader>           _reader;
+  std::unique_ptr<Remover>          _remover;
   std::unique_ptr<Writer>           _writer;
   std::deque<std::function<bool()>> _steps;
   int                               _polls  = 0;
@@ -638,7 +992,7 @@ private:
 };
 } // namespace
 
-TEST_CASE("Objects are read from any fragment engine", "[cache][read]")
+TEST_CASE("Objects are written to and read from any fragment engine", "[cache][read][write]")
 {
   init_cache(256 * 1024 * 1024);
   this_ethread()->schedule_imm(new Script);

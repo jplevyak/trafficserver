@@ -1693,6 +1693,39 @@ OpenReadStartHeadTest::add_cases()
     });
   }
 
+  // 19. The head is where the next aggregation buffer goes. It is too late for a client's read to have it evacuated, so that
+  // misses. A writer replaces the head, and has to get the alternates in it.
+  for (bool const is_for_client : {true, false}) {
+    begin(is_for_client ? "19 aggregation window, client" : "19 aggregation window, writer");
+    then([=, this] {
+      SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
+      CacheKey key;
+      rand_CacheKey(&key);
+      int64_t const        block = (_stripe->directory.header->agg_pos - _stripe->start + AGG_SIZE / 2) / CACHE_BLOCK_SIZE;
+      StripeEngine::Search search;
+      dir_clear(&search.dir);
+      dir_set_offset(&search.dir, block);
+      dir_set_phase(&search.dir, !_stripe->directory.header->phase);
+      dir_set_head(&search.dir, true);
+      dir_set_approx_size(&search.dir, DOC_BUFFER_SIZE);
+      REQUIRE(_stripe->dir_valid(&search.dir));
+      REQUIRE(!_stripe->dir_agg_valid(&search.dir));
+      REQUIRE(_stripe->directory.insert(&key, _stripe, &search.dir));
+      REQUIRE(_stripe->directory.probe(&key, _stripe, &search.dir, &search.last_collision));
+      search.buf    = make_http_doc(key);
+      search.nbytes = DOC_BUFFER_SIZE;
+      search.next   = StripeEngine::Search::Next::CHECK;
+
+      FragmentRead read;
+      read.key           = key;
+      read.kind          = FragmentKind::HEAD;
+      read.is_for_client = is_for_client;
+      bool const is_done = _stripe->stripe_engine.resume(read, std::move(search));
+      EXPECT(is_done);
+      EXPECT(read.status == (is_for_client ? FragmentStatus::ABSENT : FragmentStatus::FOUND));
+    });
+  }
+
   // 20. Both alternates have lost their bodies. The read rewrites the header block without the one it chose, starts over,
   // chooses the other, and with none left removes the entry. A plugin's selection hook sees each choice, never with the
   // stripe lock held. This case is last, as the hook stays installed.
