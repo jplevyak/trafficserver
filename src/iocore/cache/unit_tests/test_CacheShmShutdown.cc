@@ -785,7 +785,7 @@ TEST_CASE("An entry inserted after the shutdown snapshot does not survive the ne
 
         // The writer's callback inserts once its Doc is in the buffer, with no AIO issued yet.
         REQUIRE(stripe.fragments->publish(key, {
-                                                 {key, writer.fragment_write.ref}
+                                                 {key, writer.fragment_write->ref}
         }) == PublishStatus::DONE);
         REQUIRE(count_unflushed_entries(stripe) == 1);
       }

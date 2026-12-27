@@ -86,7 +86,7 @@ public:
   make_write(StripeSM *stripe)
   {
     this->prepare_write();
-    return new StripeWrite(stripe, &this->fragment_write);
+    return new StripeWrite(stripe, &*this->fragment_write);
   }
 
   int

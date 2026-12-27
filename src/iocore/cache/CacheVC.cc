@@ -538,7 +538,7 @@ CacheVC::scanUpdateDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   cancel_trigger();
   set_io_not_in_progress();
   PublishStatus status = PublishStatus::REFUSED;
-  if (fragment_write.status == StoreStatus::STORED) {
+  if (fragment_write->status == StoreStatus::STORED) {
     status = this->publish_head(true);
     if (status == PublishStatus::BUSY) {
       VC_SCHED_LOCK_RETRY();

@@ -280,12 +280,11 @@ private:
 FragmentRef
 StripeEngine::ref_to(Dir const &dir)
 {
-  FragmentRef ref;
-  Dir         entry = dir;
-  dir_set_next(&entry, 0); // Is about the place of the entry in the directory.
-  static_assert(sizeof(entry.w) <= sizeof(ref.words));
-  std::memcpy(ref.words, entry.w, sizeof(entry.w));
-  return ref;
+  // Each hit does this, and to copy the words into memory and load them from there as one stalls the CPU.
+  // What is left out is dir_next(), which is about the place of the entry in the directory.
+  return {
+    .words = {uint64_t{dir.w[0]} | uint64_t{dir.w[1]} << 16 | uint64_t{dir.w[2]} << 32, dir.w[4]}
+  };
 }
 
 void
@@ -300,7 +299,11 @@ Dir
 StripeEngine::entry_of(FragmentRef ref)
 {
   Dir dir;
-  std::memcpy(dir.w, ref.words, sizeof(dir.w));
+  dir.w[0] = static_cast<uint16_t>(ref.words[0]);
+  dir.w[1] = static_cast<uint16_t>(ref.words[0] >> 16);
+  dir.w[2] = static_cast<uint16_t>(ref.words[0] >> 32);
+  dir.w[3] = 0;
+  dir.w[4] = static_cast<uint16_t>(ref.words[1]);
   return dir;
 }
 
@@ -372,8 +375,8 @@ StripeEngine::try_read(FragmentRead &read)
   read.was_compressed = state > RAM_HIT_COMPRESS_NONE;
   read.is_expiring =
     _stripe->within_hit_evacuate_window(&search.dir, _stripe->start + _stripe->published_position().block() * CACHE_BLOCK_SIZE);
-  read.ref    = ref_to(search.dir);
-  read.found  = Doc::in(std::move(search.buf));
+  read.ref = ref_to(search.dir);
+  Doc::describe(std::move(search.buf), read.found);
   read.status = FragmentStatus::FOUND;
   return true;
 }
@@ -501,8 +504,8 @@ StripeEngine::_advance(FragmentRead &read, Search &search)
       break;
     }
   }
-  read.ref    = ref_to(search.dir);
-  read.found  = Doc::in(std::move(search.buf));
+  read.ref = ref_to(search.dir);
+  Doc::describe(std::move(search.buf), read.found);
   read.status = FragmentStatus::FOUND;
   return Step::DONE;
 }
@@ -779,7 +782,7 @@ private:
     if (!Doc::decode_alternates(block)) {
       return false;
     }
-    _scan->found = Doc::in(std::move(block));
+    Doc::describe(std::move(block), _scan->found);
     return true;
   }
 

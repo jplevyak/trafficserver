@@ -38,6 +38,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 class Stripe;
 
@@ -270,9 +271,8 @@ struct CacheVC : public CacheVConnection {
   VIO                   vio;
   FragmentRead          fragment_read;
   uint64_t              writers_seen = 0; ///< What OpenDir::writers_of() was before @c fragment_read was asked for.
-  FragmentWrite         fragment_write;
-  FragmentRef           first_ref;    ///< The head that is being read.
-  FragmentRef           earliest_ref; ///< The first fragment of the body that is being read or written.
+  FragmentRef           first_ref;        ///< The head that is being read.
+  FragmentRef           earliest_ref;     ///< The first fragment of the body that is being read or written.
   CacheFragType         frag_type    = CACHE_FRAG_TYPE_NONE;
   CacheAlternateVector *write_vector = nullptr;
   CacheReadPolicy      *policy       = nullptr; // how to read, or nullptr to take the first alternate
@@ -330,7 +330,8 @@ struct CacheVC : public CacheVConnection {
       unsigned int is_earliest_held        : 1; // earliest_ref is held
     } f;
   };
-  std::unique_ptr<FragmentScan> scan; ///< Of @c stripe, for a scan.
+  std::unique_ptr<FragmentScan> scan;           ///< Of @c stripe, for a scan.
+  std::optional<FragmentWrite>  fragment_write; ///< Only a writer has one, as a read that hits is too short to set it up.
   // end region C
 };
 

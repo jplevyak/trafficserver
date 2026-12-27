@@ -78,8 +78,12 @@ struct Doc {
   /// Make this the document for a fragment. It has room for size_for() bytes. What depends on the stripe is left clear.
   void fill(FragmentWrite const &write);
 
-  /// What is in the document at the start of @a block, whose lengths are known to be good.
-  static Fragment in(Ptr<IOBufferData> block);
+  /** Tell what is in a document.
+
+      @param[in] block Has the document at the start. Its lengths are known to be good.
+      @param[out] fragment All of it is set.
+   */
+  static void describe(Ptr<IOBufferData> block, Fragment &fragment);
 
   /// Decode the alternates of the document at the start of @a block in place. Returns @c false if they are corrupt.
   static bool decode_alternates(Ptr<IOBufferData> const &block);

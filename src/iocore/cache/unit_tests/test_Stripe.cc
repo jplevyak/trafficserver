@@ -112,7 +112,7 @@ TEST_CASE("The behavior of StripeSM::add_writer.")
   init_disk(disk);
   StripeSM    stripe{&disk, 10, 0};
   StripeWrite write;
-  write.write = &vc.fragment_write;
+  write.write = &vc.fragment_write.emplace();
 
   SECTION("Branch tests.")
   {
@@ -127,11 +127,11 @@ TEST_CASE("The behavior of StripeSM::add_writer.")
     for (int pending = 0; pending <= test_parameters.initial_buffer_size; pending += AGG_SIZE) {
       stripe.add_writer(&write);
     }
-    write.size                    = test_parameters.agg_len;
-    vc.fragment_write.data_size   = test_parameters.write_len;
-    vc.fragment_write.header_size = test_parameters.header_len;
-    vc.fragment_write.has_readers = test_parameters.readers;
-    bool result                   = stripe.add_writer(&write);
+    write.size                     = test_parameters.agg_len;
+    vc.fragment_write->data_size   = test_parameters.write_len;
+    vc.fragment_write->header_size = test_parameters.header_len;
+    vc.fragment_write->has_readers = test_parameters.readers;
+    bool result                    = stripe.add_writer(&write);
     CHECK(test_parameters.result == result);
   }
 
@@ -146,8 +146,8 @@ TEST_CASE("The behavior of StripeSM::add_writer.")
 
     SECTION("header_len")
     {
-      vc.fragment_write.header_size = MAX_FRAG_SIZE - sizeof(Doc);
-      bool result                   = stripe.add_writer(&write);
+      vc.fragment_write->header_size = MAX_FRAG_SIZE - sizeof(Doc);
+      bool result                    = stripe.add_writer(&write);
       CHECK(true == result);
     }
 

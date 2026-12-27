@@ -277,12 +277,13 @@ free_CacheVC(CacheVC *cont)
   cont->_action.cancelled = 0;
   cont->_action.mutex.clear();
   cont->mutex.clear();
-  cont->part.clear();
-  cont->head_part.clear();
+  // Nothing else in a fragment has to be reset for the constructor.
+  cont->part.block.clear();
+  cont->head_part.block.clear();
   ink_assert(!cont->fragment_read.is_waiting());
-  cont->fragment_read.found.clear();
-  ink_assert(cont->fragment_write.status != StoreStatus::WAITING);
-  cont->fragment_write.data.clear();
+  cont->fragment_read.found.block.clear();
+  ink_assert(!cont->fragment_write || cont->fragment_write->status != StoreStatus::WAITING);
+  cont->fragment_write.reset();
   cont->blocks.clear();
   cont->writer_buf.clear();
   cont->alternate_index = CACHE_ALT_INDEX_DEFAULT;

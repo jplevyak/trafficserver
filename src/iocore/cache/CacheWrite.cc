@@ -209,7 +209,7 @@ CacheVC::openWriteRemoveHead(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED
 PublishStatus
 CacheVC::publish_head(bool needs_old)
 {
-  FragmentChange head{first_key, fragment_write.ref, {}, needs_old};
+  FragmentChange head{first_key, fragment_write->ref, {}, needs_old};
   FragmentChange body;
   {
     OpenDir::Lock lock{stripe->open_dir, first_key};
@@ -229,7 +229,7 @@ CacheVC::publish_head(bool needs_old)
   OpenDir::Lock lock{stripe->open_dir, first_key};
   od->is_publishing = false;
   if (status == PublishStatus::DONE) {
-    od->first_ref = od->current(fragment_write.ref);
+    od->first_ref = od->current(fragment_write->ref);
     if (body.ref) {
       od->move_resident_alt = false;
     }
@@ -269,17 +269,17 @@ CacheVC::publish_head(bool needs_old)
 void
 CacheVC::prepare_write()
 {
-  FragmentWrite write;
-  write.writer      = this;
-  write.type        = frag_type;
-  write.object_key  = first_key;
-  write.object_size = total_len;
-  write.header_size = header_len;
-  write.data_size   = write_len;
-  write.pin_time    = pin_in_cache;
-  write.is_urgent   = f.evac_vector;
-  write.is_synced   = f.sync && f.use_first_key;
-  write.has_readers = f.readers;
+  FragmentWrite &write = fragment_write.emplace();
+  write.writer         = this;
+  write.type           = frag_type;
+  write.object_key     = first_key;
+  write.object_size    = total_len;
+  write.header_size    = header_len;
+  write.data_size      = write_len;
+  write.pin_time       = pin_in_cache;
+  write.is_urgent      = f.evac_vector;
+  write.is_synced      = f.sync && f.use_first_key;
+  write.has_readers    = f.readers;
 
   if (!f.use_first_key) {
     write.kind = fragment ? FragmentKind::BODY : FragmentKind::EARLIEST;
@@ -319,7 +319,6 @@ CacheVC::prepare_write()
     }
     f.single_fragment = write.data_size == write.object_size;
   }
-  fragment_write = std::move(write);
 }
 
 /// Have the fragment that prepare_write() set up stored, and go on once it is.
@@ -335,8 +334,8 @@ CacheVC::write_prepared()
   if (max_doc_error) {
     ts::Metrics::Counter::increment(cache_rsb.write_backlog_failure);
     ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.write_backlog_failure);
-    fragment_write.status = StoreStatus::FAILED;
-  } else if (!stripe->fragments->store(fragment_write)) {
+    fragment_write->status = StoreStatus::FAILED;
+  } else if (!stripe->fragments->store(*fragment_write)) {
     PUSH_HANDLER(&CacheVC::handleWriteDone);
     return EVENT_CONT;
   }
@@ -367,8 +366,8 @@ CacheVC::handleWriteDone(int event, Event * /* e ATS_UNUSED */)
 void
 CacheVC::finish_write()
 {
-  fragment_write.data.clear();
-  if (fragment_write.status == StoreStatus::FAILED) {
+  fragment_write->data.clear();
+  if (fragment_write->status == StoreStatus::FAILED) {
     ts::Metrics::Counter::increment(cache_rsb.status[op_type].failure);
     ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[op_type].failure);
     io.aio_result = AIO_SOFT_FAILURE;
@@ -379,14 +378,14 @@ bool
 CacheVC::add_body_fragment()
 {
   if (stripe->fragments->publish(first_key, {
-                                              {key, fragment_write.ref}
+                                              {key, fragment_write->ref}
   }) == PublishStatus::BUSY) {
     return false;
   }
   // Needed in case the writer aborts.
   if (!fragment) {
     ink_assert(key == earliest_key);
-    earliest_ref = fragment_write.ref;
+    earliest_ref = fragment_write->ref;
   } else {
     // Store the offset only if there is a table.
     // There is no alt (and thence no table) for types without alternates.

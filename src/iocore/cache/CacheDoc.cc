@@ -61,11 +61,10 @@ Doc::fill(FragmentWrite const &write)
   write.copy_data(this->data());
 }
 
-Fragment
-Doc::in(Ptr<IOBufferData> block)
+void
+Doc::describe(Ptr<IOBufferData> block, Fragment &fragment)
 {
-  Doc const *doc = reinterpret_cast<Doc const *>(block->data());
-  Fragment   fragment;
+  Doc const *doc         = reinterpret_cast<Doc const *>(block->data());
   fragment.object_key    = doc->first_key;
   fragment.key           = doc->key;
   fragment.type          = static_cast<CacheFragType>(doc->doc_type);
@@ -75,14 +74,15 @@ Doc::in(Ptr<IOBufferData> block)
   fragment.data_offset   = doc->prefix_len();
   fragment.data_size     = doc->data_len();
   fragment.block         = std::move(block);
-  return fragment;
 }
 
 bool
 Doc::decode_alternates(Ptr<IOBufferData> const &block)
 {
   Doc const *doc = reinterpret_cast<Doc const *>(block->data());
-  return in(block).decode_alternates(ts::VersionNumber(doc->v_major, doc->v_minor));
+  Fragment   fragment;
+  Doc::describe(block, fragment);
+  return fragment.decode_alternates(ts::VersionNumber(doc->v_major, doc->v_minor));
 }
 
 void
