@@ -140,8 +140,11 @@ private:
 
     A document that is not good is marked as corrupt. The caller has the stripe lock.
 
+    @param[in] stripe Where it was read from.
+    @param[in] dir Its entry.
     @param[in] key What was looked for.
     @param[in] nbytes How much was read.
+    @param[in,out] buf The document, which is changed in place.
     @param[in] object_size The size of the object, or 0 if it is not known.
     @param[in] is_from_memory Whether it was in the RAM cache already.
     @param[in] is_for_client Whether it was read for a client, so may be again.

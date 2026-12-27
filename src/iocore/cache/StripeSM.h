@@ -164,6 +164,7 @@ public:
 
   /** Look for a directory entry without the stripe lock.
 
+      @param[in] key What to look for.
       @param[out] entry If one is found, a copy of the first that could be for @a key, which is valid. As with any entry, the
       document can be for another key.
       @return This was so at some time during the call.
@@ -190,6 +191,7 @@ public:
   /** Copy what is queued to the write buffer, and write that to disk if there is enough.
 
       @param[in] event If this is @c EVENT_CALL then the write in @a data is not sent an event when it is copied.
+      @param[in] data The StripeWrite, if @a event is @c EVENT_CALL. Otherwise it is not used.
       @return @c EVENT_RETURN if the write in @a data has been copied.
    */
   int aggWrite(int event, void *data);

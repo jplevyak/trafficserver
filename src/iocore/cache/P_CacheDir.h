@@ -452,6 +452,7 @@ public:
   int probe(const CacheKey *, const StripeSM *, Dir *, const Dir **) const;
   /** Look for the first entry that could be for @a key, without the stripe lock.
 
+      @param[in] key What to look for.
       @param[out] entry A copy of that, if it is found. It can be stale, or for another key with the same tag.
       @return This is only true if the version of the segment is even before, and the same after. If it changes meanwhile, then
       the result can be anything.

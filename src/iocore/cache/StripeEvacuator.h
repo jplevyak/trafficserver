@@ -43,7 +43,8 @@ class StripeEvacuator final : public Continuation
 public:
   /** Make room for a fragment.
 
-      @param[in] from Where it is.
+      @param[in] stripe Where it is, and stays.
+      @param[in] from Its entry.
       @param[in] nbytes How much will be read to @c write.copy.
    */
   StripeEvacuator(StripeSM *stripe, Dir const &from, int nbytes);
