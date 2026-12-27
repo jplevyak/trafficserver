@@ -1643,7 +1643,7 @@ OpenReadStartHeadTest::add_cases()
       *reader                  = new_reader(_stripe, -1);
       *action                  = c.operation == Operation::READ_HTTP ?
                                    cacheProcessor.open_read(*reader, key.get(), new_policy(_request.request_get())) :
-                                 c.operation == Operation::READ ? cacheProcessor.open_read(*reader, &key->hash, CACHE_FRAG_TYPE_HTTP) :
+                                 c.operation == Operation::READ ? cacheProcessor.open_read(*reader, &key->hash, CACHE_FRAG_TYPE_NONE) :
                                                                   cacheProcessor.lookup(*reader, key.get(), CACHE_FRAG_TYPE_HTTP);
       if (c.event != 0) {
         EXPECT((*reader)->calls == 1);
