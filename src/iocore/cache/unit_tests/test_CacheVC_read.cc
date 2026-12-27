@@ -59,8 +59,12 @@ dir_at_stripe_start()
   return dir;
 }
 
+struct ReadingVC : public FakeVC {
+  Dir dir; ///< Where @c buf is said to have been read from.
+};
+
 void
-init_vc_for_reading(FakeVC &vc, StripeSM &stripe, Dir const &dir)
+init_vc_for_reading(ReadingVC &vc, StripeSM &stripe, Dir const &dir)
 {
   vc.mutex  = new_ProxyMutex();
   vc.stripe = &stripe;
@@ -71,7 +75,7 @@ init_vc_for_reading(FakeVC &vc, StripeSM &stripe, Dir const &dir)
 
 // Non-HTTP and unchecksummed, so digest_fragment() never interprets the bytes after the Doc header.
 Doc *
-make_doc(FakeVC &vc, CacheKey const &key, uint32_t len, uint32_t hlen)
+make_doc(ReadingVC &vc, CacheKey const &key, uint32_t len, uint32_t hlen)
 {
   Doc *doc       = reinterpret_cast<Doc *>(vc.buf->data());
   doc->magic     = DOC_MAGIC;
@@ -89,7 +93,7 @@ make_doc(FakeVC &vc, CacheKey const &key, uint32_t len, uint32_t hlen)
 
 // Stands in for a read of the disk that is done.
 void
-digest_read(FakeVC &vc, CacheKey const &key, std::size_t nbytes)
+digest_read(ReadingVC &vc, CacheKey const &key, std::size_t nbytes)
 {
   SCOPED_MUTEX_LOCK(lock, vc.stripe->mutex, this_ethread());
   digest_fragment(vc.stripe, vc.dir, key, nbytes, vc.buf, 0, false, false);
@@ -140,7 +144,7 @@ TEST_CASE("digest_fragment checks Doc lengths at the 4K boundary", "[cache][read
   key.b[1] = 0x5678;
   REQUIRE(stripe.dir_valid(&dir));
 
-  FakeVC vc;
+  ReadingVC vc;
   init_vc_for_reading(vc, stripe, dir);
 
   Doc *doc = make_doc(vc, key, c.len, c.hlen);
@@ -157,7 +161,7 @@ struct CollisionCase {
   bool     corrupt;
 };
 
-// The header block is too short to hold an alternate, so a doc that reaches unmarshal_alternates turns corrupt. The fitting
+// The header block is too short to hold an alternate, so a doc that reaches decode_alternates turns corrupt. The fitting
 // foreign row proves STORE_COLLISION takes a foreign doc that far, so the unfit foreign row staying intact means it stopped
 // before the overrun and was left for the caller's key check.
 constexpr std::array<CollisionCase, 3> collision_cases = {
@@ -190,7 +194,7 @@ TEST_CASE("digest_fragment leaves an unfit Doc that is not ours as a collision",
   CacheKey other = key;
   other.b[0]     = 0x4321;
 
-  FakeVC vc;
+  ReadingVC vc;
   init_vc_for_reading(vc, stripe, dir);
 
   Doc *doc      = make_doc(vc, c.ours ? key : other, c.len, 8);
@@ -220,7 +224,7 @@ struct OverwriteCase {
   bool     exposed;
 };
 
-// get_header and get_single_data trust the lengths of whatever doc sits in first_buf.
+// get_header and get_single_data trust the lengths of whatever is in head_part.
 constexpr std::array<OverwriteCase, 2> overwrite_cases = {
   {
    {4096, true},
@@ -230,7 +234,7 @@ constexpr std::array<OverwriteCase, 2> overwrite_cases = {
 
 } // namespace
 
-TEST_CASE("openWriteOverwrite keeps a corrupt Doc out of first_buf", "[cache][write]")
+TEST_CASE("openWriteOverwrite keeps a corrupt Doc out of head_part", "[cache][write]")
 {
   OverwriteCase c = GENERATE(from_range(overwrite_cases));
   INFO("len " << c.len);
@@ -247,7 +251,7 @@ TEST_CASE("openWriteOverwrite keeps a corrupt Doc out of first_buf", "[cache][wr
   key.b[1] = 0x5678;
   REQUIRE(stripe.dir_valid(&dir));
 
-  FakeVC vc;
+  ReadingVC vc;
   init_vc_for_reading(vc, stripe, dir);
   vc.first_key = key;
 
@@ -273,6 +277,6 @@ TEST_CASE("openWriteOverwrite keeps a corrupt Doc out of first_buf", "[cache][wr
   vc.handleEvent(FRAGMENT_EVENT_READ, nullptr);
 
   CHECK(callback.event == CACHE_EVENT_OPEN_WRITE);
-  CHECK(static_cast<bool>(vc.first_buf) == c.exposed);
+  CHECK(static_cast<bool>(vc.head_part) == c.exposed);
   CHECK(static_cast<bool>(od.first_ref) == c.exposed);
 }

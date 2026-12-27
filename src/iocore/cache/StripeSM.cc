@@ -959,7 +959,7 @@ StripeSM::_copy_writer_to_aggregation(StripeWrite *stripe_write)
   Doc                 *doc = this->_write_buffer.emplace(stripe_write->size);
 
   ink_assert(!has_alternates(write.type) || write.header_size || write.data_size);
-  ink_assert(this->round_to_approx_size(write.doc_size()) == stripe_write->size);
+  ink_assert(this->round_to_approx_size(Doc::size_for(write)) == stripe_write->size);
 
   CacheKey const &entry_key = write.kind == FragmentKind::HEAD ? write.object_key : write.key;
   dir_set_tag(&stripe_write->dir, DIR_MASK_TAG(entry_key.slice32(2)));
@@ -970,7 +970,7 @@ StripeSM::_copy_writer_to_aggregation(StripeWrite *stripe_write)
   dir_set_head(&stripe_write->dir, write.kind != FragmentKind::BODY);
   dir_set_pinned(&stripe_write->dir, write.pin_time != 0);
 
-  write.copy_to(doc);
+  doc->fill(write);
   doc->sync_serial     = this->directory.header->sync_serial;
   doc->write_serial    = this->directory.header->write_serial;
   stripe_write->serial = doc->write_serial;

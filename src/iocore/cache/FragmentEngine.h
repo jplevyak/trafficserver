@@ -32,7 +32,6 @@
 
 struct CacheAlternateVector;
 class Continuation;
-struct Doc;
 
 /** Names one stored version of a fragment. Only the engine that made it knows what is in it.
 
@@ -47,6 +46,83 @@ struct FragmentRef {
     return (words[0] | words[1]) != 0;
   }
   bool operator==(FragmentRef const &) const = default;
+};
+
+/** What is in a stored fragment, however the engine keeps it.
+
+    Others can have the same memory, so it must not be changed.
+ */
+struct Fragment {
+  Ptr<IOBufferData> block{};    ///< Has the header and the data.
+  CacheKey          object_key; ///< What the head of the object is stored by.
+  CacheKey          key;        ///< Of the data. In a head this is not what it is stored by.
+  CacheFragType     type          = CACHE_FRAG_TYPE_NONE;
+  uint64_t          object_size   = 0; ///< Of the body that the data is from, as far as it was known.
+  uint32_t          header_offset = 0; ///< In @c block.
+  uint32_t          header_size   = 0; ///< Of the alternates, which are decoded, or of another header.
+  uint32_t          data_offset   = 0; ///< In @c block.
+  uint32_t          data_size     = 0;
+
+  explicit
+  operator bool() const
+  {
+    return static_cast<bool>(block);
+  }
+
+  char *
+  header() const
+  {
+    return block->data() + header_offset;
+  }
+
+  char *
+  data() const
+  {
+    return block->data() + data_offset;
+  }
+
+  /// Where the data ends in @c block.
+  int64_t
+  data_end() const
+  {
+    return static_cast<int64_t>(data_offset) + data_size;
+  }
+
+  /// Whether the data is all of the body.
+  bool
+  has_whole_body() const
+  {
+    return data_size == object_size;
+  }
+
+  /// A block with the data, which shares the memory.
+  Ptr<IOBufferBlock>
+  data_block() const
+  {
+    Ptr<IOBufferData> shared = block;
+    return make_ptr(new_IOBufferBlock(shared, data_size, data_offset));
+  }
+
+  void
+  clear()
+  {
+    *this = {};
+  }
+
+  /** Get the alternates, which are used in place.
+
+      @param[out] alternates What they are added to.
+      @param[in] owner Is kept for as long as they are used, if this is not @c nullptr. Otherwise the caller sees to that.
+      @return Whether the header has nothing else.
+   */
+  bool load_alternates(CacheAlternateVector &alternates, RefCountObj *owner = nullptr) const;
+
+  /** Decode the alternates in place, from what CacheAlternateVector::marshal() makes.
+
+      @param[in] version Of the cache that they were stored by.
+      @return @c false if they are corrupt.
+   */
+  bool decode_alternates(ts::VersionNumber const &version) const;
 };
 
 /// What a fragment is to its object.
@@ -77,13 +153,13 @@ struct FragmentRead {
 
   /// @name Answered by the engine
   /// @{
-  FragmentStatus    status = FragmentStatus::NONE;
-  Ptr<IOBufferData> buf; ///< The Doc, with its alternates decoded. Others can have it too, so it must not be changed.
-  FragmentRef       ref;
-  bool              is_from_memory   = false;
-  bool              was_compressed   = false; ///< In memory.
-  bool              is_expiring      = false; ///< Would be lost soon, unless it is kept.
-  bool              had_other_object = false; ///< If absent, whether something else had to be read to find that out.
+  FragmentStatus status = FragmentStatus::NONE;
+  Fragment       found;
+  FragmentRef    ref;
+  bool           is_from_memory   = false;
+  bool           was_compressed   = false; ///< In memory.
+  bool           is_expiring      = false; ///< Would be lost soon, unless it is kept.
+  bool           had_other_object = false; ///< If absent, whether something else had to be read to find that out.
   /// @}
 
   void *pending = nullptr; ///< For the engine, while it is waiting.
@@ -135,11 +211,11 @@ struct FragmentWrite {
 
   void *pending = nullptr; ///< For the engine, while it is waiting.
 
-  /// The size of the Doc for this.
-  uint32_t doc_size() const;
+  /// Copy the header to @a to, which is aligned for a pointer and has room for @c header_size bytes.
+  void copy_header(char *to) const;
 
-  /// Make the Doc for this in @a doc, which has room for doc_size() bytes. What only the engine knows is left clear.
-  void copy_to(Doc *doc) const;
+  /// Copy the data to @a to, which has room for @c data_size bytes.
+  void copy_data(char *to) const;
 };
 
 /** A walk over the heads that are stored, and the one it has come to.
@@ -151,10 +227,10 @@ struct FragmentScan {
 
   /// @name Answered by the engine
   /// @{
-  FragmentStatus    status = FragmentStatus::NONE; ///< It is @c ABSENT after the last.
-  CacheKey          key;                           ///< Of the object.
-  FragmentRef       ref;
-  Ptr<IOBufferData> buf; ///< The start of the Doc, which has its alternates, decoded, but not its data.
+  FragmentStatus status = FragmentStatus::NONE; ///< It is @c ABSENT after the last.
+  CacheKey       key;                           ///< Of the object.
+  FragmentRef    ref;
+  Fragment       found; ///< Its data is not to be used, only the size of that.
   /// @}
 
   void *pending = nullptr; ///< For the engine, until the end.
@@ -162,6 +238,12 @@ struct FragmentScan {
 
 constexpr int FRAGMENT_EVENT_READ   = AIO_EVENT_DONE;
 constexpr int FRAGMENT_EVENT_STORED = AIO_EVENT_DONE;
+
+/// How many bytes of data an engine takes in a fragment.
+struct FragmentSizes {
+  uint32_t target; ///< For all but the last of a body. It is not more than @c max.
+  uint32_t max;
+};
 
 /// A change to what is found by a key.
 struct FragmentChange {
@@ -230,6 +312,9 @@ public:
       This ends the hold on an EARLIEST fragment that was found, if the reader has not taken that over.
    */
   virtual void cancel(FragmentRead &read) = 0;
+
+  /// Any fragment that is stored has to keep to these. They can change at any time.
+  virtual FragmentSizes sizes() const = 0;
 
   /** Store a fragment. The caller holds the lock of the writer.
 

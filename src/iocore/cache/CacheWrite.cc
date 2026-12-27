@@ -22,7 +22,6 @@
  */
 
 #include "CacheVC.h"
-#include "P_CacheDoc.h"
 #include "P_CacheAlternateVector.h"
 #include "P_CacheInternal.h"
 #include "iocore/cache/Cache.h"
@@ -151,10 +150,9 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       alternate_index = write_vector->insert(&alternate, alternate_index);
     }
 
-    if (od->move_resident_alt && first_buf.get() && !od->has_multiple_writers()) {
-      Doc *doc          = reinterpret_cast<Doc *>(first_buf->data());
-      int  small_doc    = static_cast<int64_t>(doc->data_len()) < static_cast<int64_t>(cache_config_alt_rewrite_max_size);
-      int  have_res_alt = doc->key == od->single_doc_key;
+    if (od->move_resident_alt && head_part && !od->has_multiple_writers()) {
+      bool const small_doc    = static_cast<int64_t>(head_part.data_size) < static_cast<int64_t>(cache_config_alt_rewrite_max_size);
+      bool const have_res_alt = head_part.key == od->single_doc_key;
       // if the new alternate is not written with the vector
       // then move the old one with the vector
       // if its a header only update move the resident alternate
@@ -169,8 +167,8 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
         ink_assert(!fragment || f.data_done);
         od->move_resident_alt  = false;
         f.rewrite_resident_alt = 1;
-        write_len              = doc->data_len();
-        Dbg(dbg_ctl_cache_update_alt, "rewriting resident alt size: %d key: %X, first_key: %X", write_len, doc->key.slice32(0),
+        write_len              = head_part.data_size;
+        Dbg(dbg_ctl_cache_update_alt, "rewriting resident alt size: %d key: %X, first_key: %X", write_len, head_part.key.slice32(0),
             first_key.slice32(0));
       }
     }
@@ -298,10 +296,9 @@ CacheVC::prepare_write()
 
   if (f.rewrite_resident_alt) {
     ink_assert(f.use_first_key);
-    Doc *res_doc      = reinterpret_cast<Doc *>(first_buf->data());
-    write.key         = res_doc->key;
-    write.object_size = res_doc->data_len();
-    write.data        = new_IOBufferBlock(first_buf, res_doc->data_len(), sizeof(Doc) + res_doc->hlen);
+    write.key         = head_part.key;
+    write.object_size = head_part.data_size;
+    write.data        = head_part.data_block();
   } else if (write_len) {
     write.data        = blocks;
     write.data_offset = offset;
@@ -535,10 +532,7 @@ CacheVC::openWriteCloseDataDone(int event, Event *e)
     VC_LOCK_RETRY_EVENT();
   }
   if (length) {
-    write_len = length;
-    if (write_len > MAX_FRAG_SIZE) {
-      write_len = MAX_FRAG_SIZE;
-    }
+    write_len = std::min<int64_t>(length, stripe->fragments->sizes().max);
     return do_write();
   }
   f.data_done = 1;
@@ -569,12 +563,10 @@ CacheVC::openWriteClose(int event, Event *e)
         return openWriteCloseDir(event, e);
       }
     }
-    if (length && (fragment || length > static_cast<int>(MAX_FRAG_SIZE))) {
+    int64_t const max_size = stripe->fragments->sizes().max;
+    if (length && (fragment || length > max_size)) {
       SET_HANDLER(&CacheVC::openWriteCloseDataDone);
-      write_len = length;
-      if (write_len > MAX_FRAG_SIZE) {
-        write_len = MAX_FRAG_SIZE;
-      }
+      write_len = std::min(length, max_size);
       return do_write();
     } else {
       return openWriteCloseHead(event, e);
@@ -612,15 +604,6 @@ CacheVC::openWriteWriteDone(int event, Event *e)
   return openWriteMain(event, e);
 }
 
-static inline int
-target_fragment_size(int target_frag_size)
-{
-  uint64_t value = (target_frag_size > 0 ? target_frag_size : cache_config_target_fragment_size) - sizeof(Doc);
-
-  ink_release_assert(value <= MAX_FRAG_SIZE);
-  return value;
-}
-
 int
 CacheVC::openWriteMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
@@ -646,19 +629,21 @@ Lagain:
       return EVENT_CONT;
     }
   }
+  FragmentSizes const sizes     = stripe->fragments->sizes();
+  int64_t const       frag_size = sizes.target;
+
   int64_t ntodo       = static_cast<int64_t>(vio.ntodo() + length);
   int64_t total_avail = vio.get_reader()->read_avail();
   int64_t avail       = total_avail;
   int64_t towrite     = avail + length;
-  int     frag_size   = target_fragment_size(stripe->frag_size);
 
   if (towrite > ntodo) {
     avail   -= (towrite - ntodo);
     towrite  = ntodo;
   }
-  if (towrite > static_cast<int>(MAX_FRAG_SIZE)) {
-    avail   -= (towrite - MAX_FRAG_SIZE);
-    towrite  = MAX_FRAG_SIZE;
+  if (towrite > sizes.max) {
+    avail   -= (towrite - sizes.max);
+    towrite  = sizes.max;
   }
   if (!blocks && towrite) {
     blocks = vio.get_reader()->block;
@@ -715,7 +700,7 @@ CacheVC::openWriteOverwrite(int event, Event *e)
   if (fragment_read.status == FragmentStatus::FOUND) {
     OpenDir::Lock lock{stripe->open_dir, first_key};
     od->first_ref = od->current(this->take_fragment());
-    first_buf     = buf;
+    head_part     = part;
   }
   fragment_read.status = FragmentStatus::NONE;
   SET_HANDLER(&CacheVC::openWriteMain);
@@ -739,8 +724,7 @@ CacheVC::openWriteStartDone(int event, Event *e)
     }
     if (fragment_read.status == FragmentStatus::FOUND) {
       FragmentRef const ref = od->current(this->take_fragment());
-      Doc              *doc = reinterpret_cast<Doc *>(buf->data());
-      if (!doc->hlen || this->load_alternates(write_vector, doc, buf.object()) != doc->hlen) {
+      if (!part.header_size || !part.load_alternates(*write_vector, part.block.get())) {
         err = ECACHE_BAD_META_DATA;
         goto Lfailure;
       }
@@ -752,13 +736,13 @@ CacheVC::openWriteStartDone(int event, Event *e)
         }
       }
       od->first_ref = ref;
-      if (doc->single_fragment()) {
+      if (part.has_whole_body()) {
         // fragment is tied to the vector
         od->move_resident_alt = true;
-        od->single_doc_key    = doc->key;
+        od->single_doc_key    = part.key;
         od->single_doc_ref    = ref;
       }
-      first_buf = buf;
+      head_part = part;
     } else if (fragment_read.status == FragmentStatus::FAILED) {
       err = ECACHE_READ_FAIL;
       goto Lfailure;

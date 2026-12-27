@@ -410,7 +410,6 @@ Cache::lookup(Continuation *cont, const CacheKey *key, CacheFragType type, std::
   c->frag_type          = type;
   c->f.lookup           = 1;
   c->stripe             = stripe;
-  c->last_collision     = nullptr;
 
   if (c->handleEvent(EVENT_INTERVAL, nullptr) == EVENT_CONT) {
     return &c->_action;
@@ -523,10 +522,7 @@ Cache::remove(Continuation *cont, const CacheKey *key, CacheFragType type, std::
   CACHE_TRY_LOCK(lock, cont->mutex, this_ethread());
   ink_assert(lock.is_locked());
   StripeSM *stripe = key_to_stripe(key, hostname);
-  // coverity[var_decl]
-  Dir result;
-  dir_clear(&result); // initialized here, set result empty so we can recognize missed lock
-  mutex = cont->mutex;
+  mutex            = cont->mutex;
 
   CacheVC *c   = new_CacheVC(cont);
   c->vio.op    = VIO::NONE;
@@ -536,7 +532,6 @@ Cache::remove(Continuation *cont, const CacheKey *key, CacheFragType type, std::
   ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
   c->first_key = c->key = *key;
   c->stripe             = stripe;
-  c->dir                = result;
   c->f.remove           = 1;
 
   SET_CONTINUATION_HANDLER(c, &CacheVC::removeEvent);

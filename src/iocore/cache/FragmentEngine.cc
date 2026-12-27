@@ -23,47 +23,83 @@
 
 #include "FragmentEngine.h"
 #include "P_CacheAlternateVector.h"
-#include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
 
-#include <cstring>
+#include "tscore/Diags.h"
 
-uint32_t
-FragmentWrite::doc_size() const
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+bool
+Fragment::load_alternates(CacheAlternateVector &alternates, RefCountObj *owner) const
 {
-  return sizeof(Doc) + header_size + data_size;
+  CacheAlternateCodec const *codec = alternate_codec(type);
+  return codec && alternates.attach(*codec, this->header(), header_size, owner) == header_size;
+}
+
+bool
+Fragment::decode_alternates(ts::VersionNumber const &version) const
+{
+  CacheAlternateCodec const *codec = alternate_codec(type);
+  ink_release_assert(codec != nullptr);
+
+  // header_size is unsigned and the walk below is not. Narrowing a header length this large would
+  // make the walk negative, skipping it and reporting success on a block nothing decoded.
+  if (header_size > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+    Warning("Fragment::decode_alternates: header length %u exceeds the maximum - corrupt cache entry", header_size);
+    return false;
+  }
+
+  char *tmp = this->header();
+  int   len = header_size;
+  while (len > 0) {
+    // The decoders read the alt header before they check any length, so a tail too short
+    // to hold one has to be rejected here rather than passed down.
+    if (len < codec->min_marshal_length()) {
+      Warning("Fragment::decode_alternates: header block ends mid alternate - corrupt cache entry");
+      return false;
+    }
+    int r = codec->unmarshal(tmp, len, version, block.get());
+
+    if (r < 0) {
+      ink_assert(!"Fragment::decode_alternates: unmarshal failed");
+      return false;
+    }
+    len -= r;
+    tmp += r;
+  }
+  return true;
 }
 
 void
-FragmentWrite::copy_to(Doc *doc) const
+FragmentWrite::copy_header(char *to) const
 {
-  doc->magic        = DOC_MAGIC;
-  doc->len          = this->doc_size();
-  doc->total_len    = object_size;
-  doc->first_key    = object_key;
-  doc->key          = key;
-  doc->hlen         = header_size;
-  doc->doc_type     = type;
-  doc->v_major      = CACHE_DB_MAJOR_VERSION;
-  doc->v_minor      = CACHE_DB_MINOR_VERSION;
-  doc->unused       = 0; // force this for forward compatibility.
-  doc->sync_serial  = 0;
-  doc->write_serial = 0;
-  doc->checksum     = DOC_NO_CHECKSUM;
-  if (pin_time) {
-    doc->pin(pin_time);
-  } else {
-    doc->unpin();
-  }
   if (alternates) {
     ink_assert(alternates->count() > 0);
-    ink_assert(!(reinterpret_cast<uintptr_t>(doc->hdr()) & (sizeof(uint64_t) - 1)));
-    [[maybe_unused]] int const nbytes = alternates->marshal(doc->hdr(), header_size);
+    ink_assert(!(reinterpret_cast<uintptr_t>(to) & (sizeof(uint64_t) - 1)));
+    [[maybe_unused]] int const nbytes = alternates->marshal(to, header_size);
     ink_assert(nbytes == static_cast<int>(header_size));
   } else if (header_size) {
-    std::memcpy(doc->hdr(), header, header_size);
+    std::memcpy(to, header, header_size);
   }
-  if (data_size) {
-    doc->set_data(data_size, data.get(), data_offset);
+}
+
+void
+FragmentWrite::copy_data(char *to) const
+{
+  int64_t skip = data_offset;
+  int64_t left = data_size;
+  for (IOBufferBlock const *b = data.get(); b && left > 0; b = b->next.get()) {
+    int64_t const size = b->_end - b->_start;
+    if (skip >= size) {
+      skip -= size;
+      continue;
+    }
+    int64_t const n = std::min(left, size - skip);
+    std::memcpy(to, b->_start + skip, n);
+    to   += n;
+    left -= n;
+    skip  = 0;
   }
 }

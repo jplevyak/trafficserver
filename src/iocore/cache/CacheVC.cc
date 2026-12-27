@@ -24,7 +24,6 @@
 #include "iocore/cache/Cache.h"
 #include "iocore/cache/CacheDefs.h"
 #include "P_CacheDisk.h"
-#include "P_CacheDoc.h"
 #include "P_CacheAlternateVector.h"
 #include "P_CacheInternal.h"
 #include "Stripe.h"
@@ -236,42 +235,6 @@ CacheVC::dead(int /* event ATS_UNUSED */, Event * /*e ATS_UNUSED */)
   return EVENT_DONE;
 }
 
-bool
-CacheVC::unmarshal_alternates(Doc *doc, Ptr<IOBufferData> &buf)
-{
-  CacheAlternateCodec const *codec = alternate_codec(doc->doc_type);
-  ts::VersionNumber          version(doc->v_major, doc->v_minor);
-
-  ink_release_assert(codec != nullptr);
-
-  // hlen is unsigned and the walk below is not. Narrowing a header length this large would
-  // make the walk negative, skipping it and reporting success on a block nothing decoded.
-  if (doc->hlen > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-    Warning("CacheVC::unmarshal_alternates: header length %u exceeds the maximum - corrupt cache entry", doc->hlen);
-    return false;
-  }
-
-  char *tmp = doc->hdr();
-  int   len = doc->hlen;
-  while (len > 0) {
-    // The decoders read the alt header before they check any length, so a tail too short
-    // to hold one has to be rejected here rather than passed down.
-    if (len < codec->min_marshal_length()) {
-      Warning("CacheVC::unmarshal_alternates: header block ends mid alternate - corrupt cache entry");
-      return false;
-    }
-    int r = codec->unmarshal(tmp, len, version, buf.get());
-
-    if (r < 0) {
-      ink_assert(!"CacheVC::unmarshal_alternates: unmarshal failed");
-      return false;
-    }
-    len -= r;
-    tmp += r;
-  }
-  return true;
-}
-
 int
 CacheVC::removeEvent(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
@@ -406,11 +369,10 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       return this->end_scan();
     }
     scan->status = FragmentStatus::NONE;
-    buf          = scan->buf;
+    part         = scan->found;
 
-    Doc *doc = reinterpret_cast<Doc *>(buf->data());
     vector.clear();
-    if (this->load_alternates(&vector, doc, buf.get()) != doc->hlen ||
+    if (!part.load_alternates(vector, part.block.get()) ||
         std::any_of(vector.view().begin(), vector.view().end(), [](CacheAlternate const &a) { return !a.valid(); })) {
       continue;
     }
@@ -430,7 +392,7 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       }
       key = vector.get(i)->object_key();
       // Not offering one whose body is lost saves the user from a change that does nothing.
-      if (!(key == doc->key) && !stripe->fragments->may_have(key)) {
+      if (!(key == part.key) && !stripe->fragments->may_have(key)) {
         continue;
       }
       // The user can set another alternate for this one, which gets its key from here.
@@ -473,12 +435,11 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       ink_assert(hostinfo_copied);
       SET_HANDLER(&CacheVC::scanRemoveDone);
       // force remove even if there is a writer
-      theCache->remove(this, &doc->first_key, static_cast<CacheFragType>(doc->doc_type),
-                       std::string_view{hname, static_cast<std::string_view::size_type>(hlen)});
+      theCache->remove(this, &part.object_key, part.type, std::string_view{hname, static_cast<std::string_view::size_type>(hlen)});
       return EVENT_CONT;
     }
     write_len         = 0;
-    frag_type         = static_cast<CacheFragType>(doc->doc_type);
+    frag_type         = part.type;
     f.use_first_key   = 1;
     f.evac_vector     = 1;
     alternate_index   = CACHE_ALT_REMOVED;
@@ -558,9 +519,9 @@ CacheVC::scanOpenWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     od->writing_vec = true;
     od->first_ref   = scan->ref;
     // The body that is in the head stays where it is, and is found by its own key from now on.
-    if (Doc const *doc = reinterpret_cast<Doc const *>(buf->data()); doc->total_len) {
+    if (part.object_size) {
       od->single_doc_ref    = scan->ref;
-      od->single_doc_key    = doc->key;
+      od->single_doc_key    = part.key;
       od->move_resident_alt = true;
     }
     header_len = write_vector->marshal_length();

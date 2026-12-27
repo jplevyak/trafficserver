@@ -79,7 +79,7 @@ bool
 decode_ram_copy(Doc *doc, Ptr<IOBufferData> &buf)
 {
   return (!cache_config_enable_checksum || doc->checksum == DOC_NO_CHECKSUM || sum_of(doc) == doc->checksum) &&
-         CacheVC::unmarshal_alternates(doc, buf);
+         Doc::decode_alternates(buf);
 }
 } // namespace
 
@@ -138,7 +138,7 @@ digest_fragment(StripeSM *stripe, Dir const &dir, CacheKey const &key, size_t nb
     // If the doc has alternates we need to unmarshal the headers before putting in the ram cache
     // unless it could be compressed
     if (!copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
-      okay = CacheVC::unmarshal_alternates(doc, buf);
+      okay = Doc::decode_alternates(buf);
     }
     // Put the request in the ram cache only if its a open_read or lookup
     if (is_for_client && okay) {
@@ -170,7 +170,7 @@ digest_fragment(StripeSM *stripe, Dir const &dir, CacheKey const &key, size_t nb
     }
     // If it could be compressed, unmarshal after
     if (copy_hdr && has_alternates(doc->doc_type) && doc->hlen && okay) {
-      okay = CacheVC::unmarshal_alternates(doc, buf);
+      okay = Doc::decode_alternates(buf);
     }
     if (!okay) {
       doc->magic = DOC_CORRUPT;
@@ -373,7 +373,7 @@ StripeEngine::try_read(FragmentRead &read)
   read.is_expiring =
     _stripe->within_hit_evacuate_window(&search.dir, _stripe->start + _stripe->published_position().block() * CACHE_BLOCK_SIZE);
   read.ref    = ref_to(search.dir);
-  read.buf    = std::move(search.buf);
+  read.found  = Doc::in(std::move(search.buf));
   read.status = FragmentStatus::FOUND;
   return true;
 }
@@ -502,7 +502,7 @@ StripeEngine::_advance(FragmentRead &read, Search &search)
     }
   }
   read.ref    = ref_to(search.dir);
-  read.buf    = std::move(search.buf);
+  read.found  = Doc::in(std::move(search.buf));
   read.status = FragmentStatus::FOUND;
   return Step::DONE;
 }
@@ -774,9 +774,13 @@ private:
   bool
   _copy(Doc const &doc, int64_t size)
   {
-    _scan->buf = new_IOBufferData(iobuffer_size_to_index(size, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
-    std::memcpy(_scan->buf->data(), &doc, size);
-    return CacheVC::unmarshal_alternates(reinterpret_cast<Doc *>(_scan->buf->data()), _scan->buf);
+    Ptr<IOBufferData> block = make_ptr(new_IOBufferData(iobuffer_size_to_index(size, MAX_BUFFER_SIZE_INDEX), MEMALIGNED));
+    std::memcpy(block->data(), &doc, size);
+    if (!Doc::decode_alternates(block)) {
+      return false;
+    }
+    _scan->found = Doc::in(std::move(block));
+    return true;
   }
 
   StripeSM         *_stripe;
@@ -867,7 +871,10 @@ StripeEngine::_with_lock(F f)
 }
 
 StripeWrite::StripeWrite(StripeSM *stripe, FragmentWrite *write)
-  : Continuation(write->writer->mutex.get()), write(write), size(stripe->round_to_approx_size(write->doc_size())), _stripe(stripe)
+  : Continuation(write->writer->mutex.get()),
+    write(write),
+    size(stripe->round_to_approx_size(Doc::size_for(*write))),
+    _stripe(stripe)
 {
   dir_clear(&dir);
   this->setThreadAffinity(write->writer->getThreadAffinity());
@@ -958,6 +965,15 @@ StripeEngine::publish(CacheKey const &object_key, std::initializer_list<Fragment
     }
   }
   return PublishStatus::DONE;
+}
+
+FragmentSizes
+StripeEngine::sizes() const
+{
+  int const      target = _stripe->frag_size > 0 ? _stripe->frag_size : cache_config_target_fragment_size;
+  uint64_t const size   = target - sizeof(Doc);
+  ink_release_assert(size <= MAX_FRAG_SIZE);
+  return {.target = static_cast<uint32_t>(size), .max = static_cast<uint32_t>(MAX_FRAG_SIZE)};
 }
 
 bool

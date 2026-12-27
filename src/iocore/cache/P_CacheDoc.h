@@ -33,6 +33,9 @@
 #define DOC_CORRUPT     ((uint32_t)0xDEADBABE)
 #define DOC_NO_CHECKSUM ((uint32_t)0xA0B0C0D0)
 
+struct Fragment;
+struct FragmentWrite;
+
 // Note : hdr() needs to be 8 byte aligned.
 struct Doc {
   uint32_t magic;     // DOC_MAGIC
@@ -65,10 +68,21 @@ struct Doc {
   int      single_fragment() const;
   char    *hdr();
   char    *data();
-  void     set_data(int len, IOBufferBlock const *block, int offset);
   void     calculate_checksum();
   void     pin(std::uint32_t const pin_in_cache);
   void     unpin();
+
+  /// The size of the document for a fragment.
+  static uint32_t size_for(FragmentWrite const &write);
+
+  /// Make this the document for a fragment. It has room for size_for() bytes. What depends on the stripe is left clear.
+  void fill(FragmentWrite const &write);
+
+  /// What is in the document at the start of @a block, whose lengths are known to be good.
+  static Fragment in(Ptr<IOBufferData> block);
+
+  /// Decode the alternates of the document at the start of @a block in place. Returns @c false if they are corrupt.
+  static bool decode_alternates(Ptr<IOBufferData> const &block);
 
   using self_type = Doc;
 };

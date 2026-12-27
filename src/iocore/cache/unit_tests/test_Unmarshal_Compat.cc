@@ -1,6 +1,6 @@
 /** @file
 
-  Version compatibility tests for CacheVC::unmarshal_alternates.
+  Version compatibility tests for Doc::decode_alternates.
 
   @section license License
 
@@ -55,8 +55,11 @@ using FragOffset = HTTPInfo::FragOffset;
 class DocBuffer
 {
 public:
-  DocBuffer(uint8_t major, uint8_t minor, int hlen) : _storage((sizeof(Doc) + hlen + 7) / sizeof(uint64_t) + 1, 0)
+  DocBuffer(uint8_t major, uint8_t minor, int hlen)
   {
+    int64_t const size = sizeof(Doc) + hlen;
+    _block             = new_IOBufferData(iobuffer_size_to_index(size, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
+    std::memset(_block->data(), 0, size);
     Doc *d = this->doc();
 
     d->magic    = DOC_MAGIC;
@@ -70,7 +73,13 @@ public:
   Doc *
   doc()
   {
-    return reinterpret_cast<Doc *>(_storage.data());
+    return reinterpret_cast<Doc *>(_block->data());
+  }
+
+  Ptr<IOBufferData> const &
+  block() const
+  {
+    return _block;
   }
 
   HTTPCacheAlt *
@@ -80,7 +89,7 @@ public:
   }
 
 private:
-  std::vector<uint64_t> _storage;
+  Ptr<IOBufferData> _block;
 };
 
 /** Initialize the alt header the way HTTPInfo::marshal leaves it, with no header heaps. */
@@ -153,15 +162,13 @@ free_frag_offsets(HTTPCacheAlt *alt)
 
 } // end anonymous namespace
 
-TEST_CASE("unmarshal_alternates selects the decoder matching the object version", "[cache][unmarshal][compat]")
+TEST_CASE("decode_alternates selects the decoder matching the object version", "[cache][unmarshal][compat]")
 {
-  Ptr<IOBufferData> buf;
-
   SECTION("an object at the layout boundary is read with the current decoder")
   {
     DocBuffer doc{make_v24_2_doc(CACHE_DB_FRAG_OFFSET_TABLE_VERSION._major, CACHE_DB_FRAG_OFFSET_TABLE_VERSION._minor)};
 
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
     check_offsets_are_sequential(doc.alt());
     // Only the current decoder leaves the table in the buffer; the 24.1 one copies it out,
     // so this is what says which of the two ran.
@@ -174,17 +181,15 @@ TEST_CASE("unmarshal_alternates selects the decoder matching the object version"
 
     // The current decoder would reject this layout outright: it expects the whole table
     // to follow the alt, and only the offsets past the integral ones are there.
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
     check_offsets_are_sequential(doc.alt());
     CHECK(reinterpret_cast<char *>(doc.alt()->m_frag_offsets) != doc.doc()->hdr() + ALT_MARSHAL_SIZE);
     free_frag_offsets(doc.alt());
   }
 }
 
-TEST_CASE("unmarshal_alternates reports failure on a malformed header length", "[cache][unmarshal][compat]")
+TEST_CASE("decode_alternates reports failure on a malformed header length", "[cache][unmarshal][compat]")
 {
-  Ptr<IOBufferData> buf;
-
   // A header block nothing decoded must never be reported as unmarshalled: the caller
   // would go on to read it as though the alts were live.
   SECTION("a header length that cannot be walked as a signed length")
@@ -192,7 +197,7 @@ TEST_CASE("unmarshal_alternates reports failure on a malformed header length", "
     DocBuffer doc{make_v24_2_doc(CACHE_DB_FRAG_OFFSET_TABLE_VERSION._major, CACHE_DB_FRAG_OFFSET_TABLE_VERSION._minor)};
 
     doc.doc()->hlen = static_cast<uint32_t>(std::numeric_limits<int>::max()) + 1;
-    CHECK_FALSE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    CHECK_FALSE(Doc::decode_alternates(doc.block()));
     CHECK(doc.alt()->m_magic == CacheAltMagic::MARSHALED);
   }
 
@@ -201,7 +206,7 @@ TEST_CASE("unmarshal_alternates reports failure on a malformed header length", "
     DocBuffer doc{make_v24_2_doc(CACHE_DB_FRAG_OFFSET_TABLE_VERSION._major, CACHE_DB_FRAG_OFFSET_TABLE_VERSION._minor)};
 
     doc.doc()->hlen = sizeof(HTTPCacheAlt) - 1;
-    CHECK_FALSE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    CHECK_FALSE(Doc::decode_alternates(doc.block()));
     CHECK(doc.alt()->m_magic == CacheAltMagic::MARSHALED);
   }
   SECTION("a valid alternate followed by a truncated tail")
@@ -211,13 +216,13 @@ TEST_CASE("unmarshal_alternates reports failure on a malformed header length", "
     DocBuffer doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen + 1};
 
     memcpy(doc.doc()->hdr(), first.doc()->hdr(), hlen);
-    CHECK_FALSE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    CHECK_FALSE(Doc::decode_alternates(doc.block()));
     CHECK(doc.alt()->m_magic == CacheAltMagic::ALIVE);
     check_offsets_are_sequential(doc.alt());
   }
 }
 
-TEST_CASE("unmarshal_alternates repairs stale well known string indices only when it owns the block", "[cache][unmarshal][compat]")
+TEST_CASE("decode_alternates repairs stale well known string indices only when it owns the block", "[cache][unmarshal][compat]")
 {
   HTTPInfo info;
 
@@ -249,11 +254,10 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
   int16_t   correct_method_idx = 0;
   int16_t   correct_scheme_idx = 0;
   {
-    DocBuffer         doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
-    Ptr<IOBufferData> buf;
+    DocBuffer doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
 
     load(doc);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
     REQUIRE(doc.alt()->m_response_hdr.valid());
     REQUIRE(doc.alt()->m_request_hdr.valid());
 
@@ -300,12 +304,11 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
 
   SECTION("an older object is repaired")
   {
-    DocBuffer         doc{OLDER_THAN_CURRENT._major, OLDER_THAN_CURRENT._minor, hlen};
-    Ptr<IOBufferData> buf;
+    DocBuffer doc{OLDER_THAN_CURRENT._major, OLDER_THAN_CURRENT._minor, hlen};
 
     load(doc);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
 
     CHECK(presence_bits(doc) == correct_bits);
     // The getters answer from these indices in preference to the strings stored beside them, so
@@ -318,12 +321,11 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
 
   SECTION("a current object is repaired even when the cache version is unchanged")
   {
-    DocBuffer         doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
-    Ptr<IOBufferData> buf;
+    DocBuffer doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
 
     load(doc);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
 
     CHECK(presence_bits(doc) == correct_bits);
     CHECK(method_idx(doc) == correct_method_idx);
@@ -332,12 +334,11 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
 
   SECTION("multiple alternates consume their own identity trailers")
   {
-    DocBuffer         doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, 2 * hlen};
-    Ptr<IOBufferData> buf;
+    DocBuffer doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, 2 * hlen};
 
     memcpy(doc.doc()->hdr(), marshalled.data(), hlen);
     memcpy(doc.doc()->hdr() + hlen, marshalled.data(), hlen);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
     CHECK(doc.alt()->m_unmarshal_len == hlen);
     auto *second = reinterpret_cast<HTTPCacheAlt *>(doc.doc()->hdr() + hlen);
     CHECK(second->m_magic == CacheAltMagic::ALIVE);
@@ -355,12 +356,11 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
 
   SECTION("a matching identity skips the field walk")
   {
-    DocBuffer         doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
-    Ptr<IOBufferData> buf;
+    DocBuffer doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
 
     memcpy(doc.doc()->hdr(), marshalled.data(), hlen);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
     CHECK(presence_bits(doc) == 0);
     CHECK(method_idx(doc) == stale_method_idx);
     CHECK(scheme_idx(doc) == stale_scheme_idx);
@@ -368,14 +368,13 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
 
   SECTION("an object without an identity is always repaired")
   {
-    DocBuffer         doc{24, 2, hlen};
-    Ptr<IOBufferData> buf;
+    DocBuffer doc{24, 2, hlen};
 
     load(doc);
     doc.alt()->m_magic  = CacheAltMagic::MARSHALED;
     doc.doc()->hlen    -= sizeof(uint64_t);
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
     CHECK(presence_bits(doc) == correct_bits);
     CHECK(method_idx(doc) == correct_method_idx);
     CHECK(scheme_idx(doc) == correct_scheme_idx);
@@ -385,15 +384,14 @@ TEST_CASE("unmarshal_alternates repairs stale well known string indices only whe
   {
     // The block may be shared with other readers at this point, so the repair must not
     // run a second time. This is what the MARSHALED check buys.
-    DocBuffer         doc{OLDER_THAN_CURRENT._major, OLDER_THAN_CURRENT._minor, hlen};
-    Ptr<IOBufferData> buf;
+    DocBuffer doc{OLDER_THAN_CURRENT._major, OLDER_THAN_CURRENT._minor, hlen};
 
     load(doc);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
     REQUIRE(doc.alt()->m_magic == CacheAltMagic::ALIVE);
 
     make_indices_stale(doc);
-    REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+    REQUIRE(Doc::decode_alternates(doc.block()));
 
     CHECK(presence_bits(doc) == 0);
     CHECK(method_idx(doc) == stale_method_idx);
@@ -429,16 +427,15 @@ TEST_CASE("attach leaves no alternates behind when one is corrupt", "[cache][unm
   HTTPInfo info;
   info.create();
   build_hdrs(info, "http://www.example.com/test.html");
-  int const         alt_len = info.marshal_length();
-  int const         hlen    = N_ALTERNATES * alt_len;
-  DocBuffer         doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
-  Ptr<IOBufferData> buf;
+  int const alt_len = info.marshal_length();
+  int const hlen    = N_ALTERNATES * alt_len;
+  DocBuffer doc{CACHE_DB_MAJOR_VERSION, CACHE_DB_MINOR_VERSION, hlen};
 
   for (int i = 0; i < N_ALTERNATES; ++i) {
     REQUIRE(info.marshal(doc.doc()->hdr() + i * alt_len, alt_len) == alt_len);
   }
   info.destroy();
-  REQUIRE(CacheVC::unmarshal_alternates(doc.doc(), buf));
+  REQUIRE(Doc::decode_alternates(doc.block()));
   if (test.corrupt != NONE_CORRUPT) {
     reinterpret_cast<HTTPCacheAlt *>(doc.doc()->hdr() + test.corrupt * alt_len)->m_magic = CacheAltMagic::DEAD;
   }

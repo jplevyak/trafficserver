@@ -30,7 +30,6 @@
 #include "iocore/eventsystem/IOBuffer.h"
 #include "iocore/eventsystem/VIO.h"
 #include "iocore/cache/Cache.h"
-#include "P_CacheDoc.h"
 #include "Stripe.h"
 #include "StripeSM.h"
 #include "tscore/ink_hrtime.h"
@@ -66,10 +65,9 @@ struct CacheVC : public CacheVConnection {
   int
   get_header(void **ptr, int *len) override
   {
-    if (first_buf) {
-      Doc *doc = reinterpret_cast<Doc *>(first_buf->data());
-      *ptr     = doc->hdr();
-      *len     = doc->hlen;
+    if (head_part) {
+      *ptr = head_part.header();
+      *len = head_part.header_size;
       return 0;
     }
 
@@ -87,13 +85,10 @@ struct CacheVC : public CacheVConnection {
   int
   get_single_data(void **ptr, int *len) override
   {
-    if (first_buf) {
-      Doc *doc = reinterpret_cast<Doc *>(first_buf->data());
-      if (doc->data_len() == doc->total_len) {
-        *ptr = doc->data();
-        *len = doc->data_len();
-        return 0;
-      }
+    if (head_part && head_part.has_whole_body()) {
+      *ptr = head_part.data();
+      *len = head_part.data_size;
+      return 0;
     }
 
     return -1;
@@ -237,19 +232,9 @@ struct CacheVC : public CacheVConnection {
     return static_cast<CacheOpType>(op_type) == CacheOpType::Scan;
   }
 
-  /** Unmarshal every alt in @a doc's header block, selecting the decoder for the
-      version @a doc was written with and repairing anything that version left stale.
-      @return @c true if the whole block was unmarshalled.
-   */
-  static bool unmarshal_alternates(struct Doc *doc, Ptr<IOBufferData> &buf);
-  /** Load alt pointers from an already unmarshalled header block.
-      The block may be shared with other readers, so it must not be modified here.
-      @return Length of header data used for alternates.
-   */
-  uint32_t load_alternates(CacheAlternateVector *info, struct Doc *doc, RefCountObj *block_ptr = nullptr);
-  bool     is_pread_capable() override;
-  bool     set_pin_in_cache(time_t time_pin) override;
-  time_t   get_pin_in_cache() override;
+  bool   is_pread_capable() override;
+  bool   set_pin_in_cache(time_t time_pin) override;
+  time_t get_pin_in_cache() override;
 
   // Start Region A
   // This set of variables are not reset when the cacheVC is freed.
@@ -257,7 +242,6 @@ struct CacheVC : public CacheVConnection {
   // These are variables that are always set to the correct values
   // before being used by the CacheVC
   CacheKey key, first_key, earliest_key, update_key;
-  Dir      dir, earliest_dir;
   // end Region A
 
   // Start Region B
@@ -267,9 +251,9 @@ struct CacheVC : public CacheVConnection {
   Action               _action;
   CacheAlternateVector vector;
   CacheAlternate       alternate;
-  Ptr<IOBufferData>    buf;
-  Ptr<IOBufferData>    first_buf;
-  Ptr<IOBufferBlock>   blocks; // data available to write
+  Fragment             part;      ///< The one that is being read.
+  Fragment             head_part; ///< The head, if it is needed after that.
+  Ptr<IOBufferBlock>   blocks;    // data available to write
   Ptr<IOBufferBlock>   writer_buf;
 
   OpenDirEntry *od = nullptr;
@@ -289,14 +273,13 @@ struct CacheVC : public CacheVConnection {
   FragmentWrite         fragment_write;
   FragmentRef           first_ref;    ///< The head that is being read.
   FragmentRef           earliest_ref; ///< The first fragment of the body that is being read or written.
-  CacheFragType         frag_type      = CACHE_FRAG_TYPE_NONE;
-  CacheAlternateVector *write_vector   = nullptr;
-  CacheReadPolicy      *policy         = nullptr; // how to read, or nullptr to take the first alternate
-  int                   header_len     = 0;       // for prepare_write
-  uint32_t              write_len      = 0;       // for prepare_write
-  StripeSM             *stripe         = nullptr;
-  const Dir            *last_collision = nullptr;
-  Event                *trigger        = nullptr;
+  CacheFragType         frag_type    = CACHE_FRAG_TYPE_NONE;
+  CacheAlternateVector *write_vector = nullptr;
+  CacheReadPolicy      *policy       = nullptr; // how to read, or nullptr to take the first alternate
+  int                   header_len   = 0;       // for prepare_write
+  uint32_t              write_len    = 0;       // for prepare_write
+  StripeSM             *stripe       = nullptr;
+  Event                *trigger      = nullptr;
   ContinuationHandler   save_handler;
   uint32_t              pin_in_cache = 0;
   ink_hrtime            start_time   = 0;
@@ -307,7 +290,7 @@ struct CacheVC : public CacheVConnection {
   int64_t               offset    = 0;       // offset into 'blocks' of data to write
   int64_t               writer_offset   = 0; // offset of the writer for reading from a writer
   int64_t               length          = 0; // length of data available to write
-  int64_t               doc_pos         = 0; // read position in 'buf'
+  int64_t               doc_pos         = 0; // read position in 'part.block'
   uint64_t              write_pos       = 0; // length written
   uint64_t              total_len       = 0; // total length written and available to write
   uint64_t              doc_len         = 0; // total_length (of the selected alternate if there are any)

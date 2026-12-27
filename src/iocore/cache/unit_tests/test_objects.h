@@ -215,7 +215,7 @@ public:
       return EVENT_CONT;
     case CACHE_EVENT_OPEN_READ:
       vc   = static_cast<CacheVConnection *>(data);
-      _vio = vc->do_io_read(this, _object.size, _buffer);
+      _vio = offset ? vc->do_io_pread(this, _object.size - offset, _buffer, offset) : vc->do_io_read(this, _object.size, _buffer);
       return EVENT_CONT;
     case VC_EVENT_READ_READY:
       _check();
@@ -238,6 +238,7 @@ public:
   int64_t           n_read       = 0;
   int               last_event   = 0;
   bool              found_writer = false;
+  int64_t           offset       = 0; ///< Where to start. Only a read from the start can be checked.
 
 private:
   void

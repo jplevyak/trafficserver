@@ -262,8 +262,7 @@ private:
       _earliest    = {};
       if (test.size == LARGE) {
         CacheAlternateVector alternates;
-        Doc                 *doc = reinterpret_cast<Doc *>(_head.buf->data());
-        REQUIRE(alternates.attach(*alternate_codec(doc->doc_type), doc->hdr(), doc->hlen, _head.buf.get()) == doc->hlen);
+        REQUIRE(_head.found.load_alternates(alternates, _head.found.block.get()));
         _earliest_key = alternates.get(0)->object_key();
         for (CacheKey key = _earliest_key; _find(key, _n_fragments == 1); next_CacheKey(&key, &key)) {
           ++_n_fragments;
@@ -286,7 +285,7 @@ private:
         Dir unused;
         CHECK(!dir_lookaside_probe(&_earliest_key, _stripe, &unused, nullptr));
       }
-      _head.buf.clear();
+      _head.found.clear();
       return true;
     });
     _read(object);

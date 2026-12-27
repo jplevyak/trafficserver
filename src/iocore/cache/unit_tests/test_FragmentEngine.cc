@@ -41,10 +41,15 @@ bool reuse_existing_cache = false;
 
 namespace
 {
-constexpr int64_t SMALL = 2 * 1024;        ///< Is stored in the head.
-constexpr int64_t LARGE = 3 * 1024 * 1024; ///< Has several fragments after the head.
+constexpr int64_t  SMALL       = 2 * 1024;   ///< Is stored in the head.
+constexpr uint32_t TARGET_SIZE = 300 * 1000; ///< Of the data in a fragment.
+constexpr uint32_t MAX_SIZE    = 500 * 1000;
+constexpr int64_t  LARGE       = 3 * 1024 * 1024; ///< Has several fragments after the head.
 
-/// Keeps fragments in a map, and counts what it is asked to do with them.
+/** Keeps fragments in a map, and counts what it is asked to do with them.
+
+    It has its own form and sizes of a fragment, so that nothing else can depend on those of a stripe.
+ */
 class MemoryEngine : public FragmentEngine
 {
 public:
@@ -103,9 +108,16 @@ public:
     read.status = FragmentStatus::NONE;
   }
 
+  FragmentSizes
+  sizes() const override
+  {
+    return {.target = TARGET_SIZE, .max = MAX_SIZE};
+  }
+
   bool
   store(FragmentWrite &write) override
   {
+    CHECK(write.data_size <= MAX_SIZE);
     if (answers == Answers::AT_ONCE) {
       _answer(write);
       return true;
@@ -237,13 +249,21 @@ public:
     return _published.size();
   }
 
+  /// Have only the first @a size bytes of the data that is found by @a key, as if that was all of it.
+  void
+  shorten(CacheKey const &key, uint32_t size)
+  {
+    Fragment &fragment = _stored.at(published(key).words[0]);
+    REQUIRE(size < fragment.data_size);
+    fragment.object_size = fragment.data_size = size;
+  }
+
   /// Get the alternates in the head that is found by @a key.
   void
   get_alternates(CacheKey const &key, CacheAlternateVector &alternates) const
   {
-    Ptr<IOBufferData> const &buf = _stored.at(published(key).words[0]);
-    Doc                     *doc = reinterpret_cast<Doc *>(buf->data());
-    REQUIRE(alternates.attach(*alternate_codec(doc->doc_type), doc->hdr(), doc->hlen, buf.get()) == doc->hlen);
+    Fragment const &head = _stored.at(published(key).words[0]);
+    REQUIRE(head.load_alternates(alternates, head.block.get()));
   }
 
   Answers               answers     = Answers::AT_ONCE;
@@ -349,7 +369,7 @@ private:
       return;
     }
     read.status      = FragmentStatus::FOUND;
-    read.buf         = _stored.at(ref.words[0]);
+    read.found       = _stored.at(ref.words[0]);
     read.ref         = ref;
     read.is_expiring = is_expiring;
     if (read.kind == FragmentKind::EARLIEST) {
@@ -363,13 +383,12 @@ private:
   {
     auto spot = scan.ref ? _published.upper_bound(_id(scan.key)) : _published.begin();
     for (; spot != _published.end(); ++spot) {
-      Ptr<IOBufferData> const &buf = _stored.at(spot->second.words[0]);
-      Doc const               *doc = reinterpret_cast<Doc const *>(buf->data());
-      if (doc->hlen && _id(doc->first_key) == spot->first) {
+      Fragment const &fragment = _stored.at(spot->second.words[0]);
+      if (fragment.header_size && _id(fragment.object_key) == spot->first) {
         scan.status = FragmentStatus::FOUND;
-        scan.key    = doc->first_key;
+        scan.key    = fragment.object_key;
         scan.ref    = spot->second;
-        scan.buf    = buf;
+        scan.found  = fragment;
         return;
       }
     }
@@ -384,20 +403,32 @@ private:
       write.status = StoreStatus::FAILED;
       return;
     }
-    Ptr<IOBufferData> buf = make_ptr(new_IOBufferData(iobuffer_size_to_index(write.doc_size(), MAX_BUFFER_SIZE_INDEX), MEMALIGNED));
-    Doc              *doc = reinterpret_cast<Doc *>(buf->data());
-    write.copy_to(doc);
-    REQUIRE((!doc->hlen || CacheVC::unmarshal_alternates(doc, buf)));
+    // Unlike in a stripe, the data goes first.
+    Fragment fragment;
+    fragment.object_key    = write.object_key;
+    fragment.key           = write.key;
+    fragment.type          = write.type;
+    fragment.object_size   = write.object_size;
+    fragment.data_offset   = 8;
+    fragment.data_size     = write.data_size;
+    fragment.header_offset = fragment.data_offset + INK_ALIGN(write.data_size, 8);
+    fragment.header_size   = write.header_size;
+
+    int64_t const size = static_cast<int64_t>(fragment.header_offset) + fragment.header_size;
+    fragment.block     = new_IOBufferData(iobuffer_size_to_index(size, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
+    write.copy_data(fragment.data());
+    write.copy_header(fragment.header());
+    REQUIRE((!fragment.header_size || fragment.decode_alternates(CACHE_DB_VERSION)));
     write.ref = {
       {_stored.size() + 1, 0}
     };
     write.status                = StoreStatus::STORED;
-    _stored[write.ref.words[0]] = buf;
+    _stored[write.ref.words[0]] = fragment;
   }
 
-  bool                                  _is_busy = false; ///< Whether it said so last.
-  std::map<uint64_t, Ptr<IOBufferData>> _stored;
-  std::map<Id, FragmentRef>             _published;
+  bool                         _is_busy = false; ///< Whether it said so last.
+  std::map<uint64_t, Fragment> _stored;
+  std::map<Id, FragmentRef>    _published;
 };
 
 constexpr int  NONE         = -1; ///< No fragment is missing.
@@ -518,6 +549,7 @@ public:
       _add_alternates(answers);
       _add_remove(answers);
       _add_remove_while_publishing(answers);
+      _add_read_past_end(answers);
       _add_failing_store(answers, 1);
       _add_failing_store(answers, 2);
       _add_read_while_writer(answers);
@@ -697,6 +729,28 @@ private:
       CHECK(_remover->last_event == CACHE_EVENT_REMOVE);
       CHECK(!_engine.published(_small.key.hash));
       CHECK(!_small.stripe()->open_dir.may_be_open(_small.key.hash));
+      return true;
+    });
+    // What comes after this uses it.
+    _write(_small);
+  }
+
+  /// A read from past the end of a body that is shorter than its alternate says fails, and removes that.
+  void
+  _add_read_past_end(Answers answers)
+  {
+    _then([=, this] {
+      _reset(answers);
+      _engine.shorten(_small.key.hash, SMALL / 2);
+      _reader         = std::make_unique<Reader>(this->mutex.get(), _small);
+      _reader->offset = SMALL / 2 + 1;
+      _reader->start();
+      return true;
+    });
+    _then([this] { return _reader->last_event != 0; });
+    _then([this] {
+      CHECK(_reader->last_event == VC_EVENT_ERROR);
+      CHECK(!_engine.published(_small.key.hash));
       return true;
     });
     // What comes after this uses it.

@@ -98,6 +98,7 @@ public:
   bool          try_read(FragmentRead &read) override;
   bool          read(FragmentRead &read) override;
   void          cancel(FragmentRead &read) override;
+  FragmentSizes sizes() const override;
   bool          store(FragmentWrite &write) override;
   PublishStatus publish(CacheKey const &object_key, std::initializer_list<FragmentChange> changes) override;
   bool          is_behind() const override;

@@ -21,7 +21,6 @@
   limitations under the License.
  */
 
-#include "P_CacheDoc.h"
 #include "P_CacheAlternateVector.h"
 #include "P_CacheInternal.h"
 #include "CacheVC.h"
@@ -92,22 +91,12 @@ FragmentRef
 CacheVC::take_fragment()
 {
   ink_assert(fragment_read.status == FragmentStatus::FOUND);
-  buf                  = std::move(fragment_read.buf);
+  part                 = std::move(fragment_read.found);
   doc_pos              = 0;
   f.doc_from_ram_cache = fragment_read.is_from_memory;
   f.compressed_in_ram  = fragment_read.was_compressed;
   fragment_read.status = FragmentStatus::NONE;
   return fragment_read.ref;
-}
-
-uint32_t
-CacheVC::load_alternates(CacheAlternateVector *info, Doc *doc, RefCountObj *block_ptr)
-{
-  CacheAlternateCodec const *codec = alternate_codec(doc->doc_type);
-  if (!codec) {
-    return static_cast<uint32_t>(-1);
-  }
-  return info->attach(*codec, doc->hdr(), doc->hlen, block_ptr);
 }
 
 int
@@ -470,14 +459,14 @@ CacheVC::openReadFromWriter(int event, Event *e)
       DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer header update", this, first_key.slice32(1));
       // Update case (b) : grab doc_len from the writer's alternate
       doc_len = alternate.object_size();
-      if (write_vc->update_key == resident_key && (has_resident || write_vc->f.rewrite_resident_alt) && write_vc->first_buf.get()) {
+      if (write_vc->update_key == resident_key && (has_resident || write_vc->f.rewrite_resident_alt) && write_vc->head_part) {
         // the resident alternate is being updated and its a
-        // header only update. The first_buf of the writer has the
+        // header only update. The head_part of the writer has the
         // document body.
-        Doc *doc   = reinterpret_cast<Doc *>(write_vc->first_buf->data());
-        writer_buf = new_IOBufferBlock(write_vc->first_buf, doc->data_len(), doc->prefix_len());
+        Fragment const &head = write_vc->head_part;
+        writer_buf           = head.data_block();
+        ink_assert(doc_len == head.data_size);
         MUTEX_RELEASE(writer_lock);
-        ink_assert(doc_len == doc->data_len());
         length            = doc_len;
         f.single_fragment = 1;
         doc_pos           = 0;
@@ -609,7 +598,7 @@ CacheVC::openReadReadDone(int event, Event *e)
   if (fragment_read.status == FragmentStatus::FOUND) {
     this->take_fragment();
     fragment++;
-    doc_pos = reinterpret_cast<Doc *>(buf->data())->prefix_len();
+    doc_pos = part.data_offset;
     next_CacheKey(&key, &key);
     SET_HANDLER(&CacheVC::openReadMain);
     return openReadMain(event, e);
@@ -660,7 +649,7 @@ CacheVC::openReadCheckWriter(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED
     return EVENT_CONT;
   }
   bool const is_complete = fragment_read.status == FragmentStatus::FOUND && fragment_read.ref == earliest_ref;
-  fragment_read.buf.clear();
+  fragment_read.found.clear();
   fragment_read.status = FragmentStatus::NONE;
   DDbg(dbg_ctl_cache_read_agg, "%p: key: %X writer %s: %" PRId64, this, first_key.slice32(1), is_complete ? "complete" : "aborted",
        vio.ndone);
@@ -694,9 +683,8 @@ int
 CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
   cancel_trigger();
-  Doc           *doc   = reinterpret_cast<Doc *>(buf->data());
   int64_t        ntodo = vio.ntodo();
-  int64_t        bytes = doc->len - doc_pos;
+  int64_t        bytes = part.data_end() - doc_pos;
   IOBufferBlock *b     = nullptr;
   if (seek_to) { // handle do_io_pread
     if (seek_to >= doc_len) {
@@ -706,8 +694,8 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     CacheAlternate::FragOffset *frags = alternate.frag_offsets();
     if (dbg_ctl_cache_seek.on()) {
       char b[CRYPTO_HEX_SIZE], c[CRYPTO_HEX_SIZE];
-      Dbg(dbg_ctl_cache_seek, "Seek @ %" PRId64 " in %s from #%d @ %" PRId64 "/%d:%s", seek_to, first_key.toHexStr(b), fragment,
-          doc_pos, doc->len, doc->key.toHexStr(c));
+      Dbg(dbg_ctl_cache_seek, "Seek @ %" PRId64 " in %s from #%d @ %" PRId64 "/%" PRId64 ":%s", seek_to, first_key.toHexStr(b),
+          fragment, doc_pos, part.data_end(), part.key.toHexStr(c));
     }
     /* Because single fragment objects can migrate to hang off an alt vector
        they can appear to the VC as multi-fragment when they are not really.
@@ -759,18 +747,18 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
         goto Lread;
       }
     }
-    doc_pos = doc->prefix_len() + seek_to;
+    doc_pos = part.data_offset + seek_to;
     if (fragment && frags) {
       doc_pos -= static_cast<int64_t>(frags[fragment - 1]);
     }
     vio.ndone = 0;
     seek_to   = 0;
     ntodo     = vio.ntodo();
-    bytes     = doc->len - doc_pos;
+    bytes     = part.data_end() - doc_pos;
     if (dbg_ctl_cache_seek.on()) {
       char target_key_str[CRYPTO_HEX_SIZE];
-      DbgPrint(dbg_ctl_cache_seek, "Read # %d @ %" PRId64 "/%d for %" PRId64 " %s", fragment, doc_pos, doc->len, bytes,
-               key.toHexStr(target_key_str));
+      DbgPrint(dbg_ctl_cache_seek, "Read # %d @ %" PRId64 "/%" PRId64 " for %" PRId64 " %s", fragment, doc_pos, part.data_end(),
+               bytes, key.toHexStr(target_key_str));
     }
 
     // This shouldn't happen for assets with alternates but it does
@@ -788,12 +776,10 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
         prev_frag_size = static_cast<int64_t>(frags[fragment - 1]);
       }
 
-      Warning("cache_seek range request bug: read %s targ %s - %s frag # %d (prev_frag %" PRId64 ") @ %" PRId64 "/%d for %" PRId64
-              " tot %" PRId64 " url '%s'",
-              doc->key.toHexStr(xt), key.toHexStr(yt), f.single_fragment ? "single" : "multi", fragment, prev_frag_size, doc_pos,
-              doc->len, bytes, doc->total_len, policy ? policy->describe().c_str() : "");
-
-      doc->magic = DOC_CORRUPT;
+      Warning("cache_seek range request bug: read %s targ %s - %s frag # %d (prev_frag %" PRId64 ") @ %" PRId64 "/%" PRId64
+              " for %" PRId64 " tot %" PRIu64 " url '%s'",
+              part.key.toHexStr(xt), key.toHexStr(yt), f.single_fragment ? "single" : "multi", fragment, prev_frag_size, doc_pos,
+              part.data_end(), bytes, part.object_size, policy ? policy->describe().c_str() : "");
 
       ts::Metrics::Counter::increment(cache_rsb.read_seek_fail);
       ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_seek_fail);
@@ -814,7 +800,7 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   if (bytes > vio.ntodo()) {
     bytes = vio.ntodo();
   }
-  b           = new_IOBufferBlock(buf, bytes, doc_pos);
+  b           = new_IOBufferBlock(part.block, bytes, doc_pos);
   b->_buf_end = b->_end;
   vio.get_writer()->append_block(b);
   vio.ndone += bytes;
@@ -856,10 +842,9 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
   if (fragment_read.status == FragmentStatus::FOUND) {
     earliest_ref       = this->take_fragment();
     f.is_earliest_held = 1;
-    Doc const *doc     = reinterpret_cast<Doc *>(buf->data());
     earliest_key       = key;
-    doc_pos            = doc->prefix_len();
-    next_CacheKey(&key, &doc->key);
+    doc_pos            = part.data_offset;
+    next_CacheKey(&key, &part.key);
     if (fragment_read.is_expiring &&
         (!cache_config_hit_evacuate_size_limit || doc_len <= static_cast<uint64_t>(cache_config_hit_evacuate_size_limit))) {
       f.hit_evacuate = 1;
@@ -874,8 +859,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
       // don't want any writers while we are evacuating the vector
       // If there is another writer then do not modify the vector.
       if (!stripe->open_write(this, false, 1)) {
-        Doc       *doc1      = reinterpret_cast<Doc *>(first_buf->data());
-        bool const is_loaded = this->load_alternates(write_vector, doc1) == doc1->hlen;
+        bool const is_loaded = head_part.load_alternates(*write_vector);
         ink_assert(is_loaded && write_vector->count() > 0);
         // A vector that did not load may not have an alternate at this index.
         if (is_loaded) {
@@ -887,7 +871,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
           stripe->fragments->remove(first_key, first_ref);
           stripe->close_write(this);
         } else {
-          buf                  = nullptr;
+          part.clear();
           fragment_read.status = FragmentStatus::NONE;
           write_len            = 0;
           header_len           = write_vector->marshal_length();
@@ -909,9 +893,9 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
           // change to create a directory entry for a resident alternate //
           // when another alternate does not exist.                      //
           /////////////////////////////////////////////////////////////////
-          if (doc1->total_len > 0) {
+          if (head_part.object_size > 0) {
             od->move_resident_alt = true;
-            od->single_doc_key    = doc1->key;
+            od->single_doc_key    = head_part.key;
             od->single_doc_ref    = first_ref;
           }
           this->prepare_write();
@@ -952,7 +936,7 @@ CacheVC::openReadVecWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */
     }
     ink_assert(f.evac_vector);
     ink_assert(has_alternates(frag_type));
-    ink_assert(!buf);
+    ink_assert(!part);
     f.evac_vector   = false;
     f.update        = 0;
     alternate_index = CACHE_ALT_INDEX_DEFAULT;
@@ -980,7 +964,6 @@ int
 CacheVC::openReadStartHead(int event, Event *e)
 {
   intptr_t err = ECACHE_NO_DOC;
-  Doc     *doc = nullptr;
   cancel_trigger();
   set_io_not_in_progress();
   if (_action.cancelled) {
@@ -1022,7 +1005,6 @@ CacheVC::openReadStartHead(int event, Event *e)
     goto Ldone;
   }
   first_ref = earliest_ref = this->take_fragment();
-  doc                      = reinterpret_cast<Doc *>(buf->data());
   if (f.lookup) {
     goto Lookup;
   }
@@ -1030,17 +1012,13 @@ CacheVC::openReadStartHead(int event, Event *e)
   // write it.
   CacheAlternate *alternate_tmp;
   if (has_alternates(frag_type)) {
-    uint32_t uml;
-    ink_assert(doc->hlen);
-    if (!doc->hlen) {
+    ink_assert(part.header_size);
+    if (!part.header_size) {
       goto Ldone;
     }
-    if ((uml = this->load_alternates(&vector, doc)) != doc->hlen) {
-      Note("OpenReadHead failed for cachekey %X : vector inconsistency - "
-           "unmarshalled %d expecting %d in %d (base=%zu, ver=%d:%d) "
-           "- vector n=%d %s",
-           key.slice32(0), uml, doc->hlen, doc->len, sizeof(Doc), doc->v_major, doc->v_minor, vector.count(),
-           alternate_codec(frag_type)->describe_block(doc->hdr(), doc->hlen).c_str());
+    if (!part.load_alternates(vector)) {
+      Note("OpenReadHead failed for cachekey %X : vector inconsistency - %u bytes - vector n=%d %s", key.slice32(0),
+           part.header_size, vector.count(), alternate_codec(frag_type)->describe_block(part.header(), part.header_size).c_str());
       err = ECACHE_BAD_META_DATA;
       goto Lremove;
     }
@@ -1066,12 +1044,11 @@ CacheVC::openReadStartHead(int event, Event *e)
     alternate = *alternate_tmp;
     key       = alternate.object_key();
     doc_len   = alternate.object_size();
-    if (key == doc->key) { // is this my data?
-      f.single_fragment = doc->single_fragment();
+    if (key == part.key) { // is this my data?
+      f.single_fragment = part.has_whole_body();
       ink_assert(f.single_fragment); // otherwise need to read earliest
-      ink_assert(doc->hlen);
-      doc_pos = doc->prefix_len();
-      next_CacheKey(&key, &doc->key);
+      doc_pos = part.data_offset;
+      next_CacheKey(&key, &part.key);
     } else {
       f.single_fragment = false;
     }
@@ -1087,16 +1064,16 @@ CacheVC::openReadStartHead(int event, Event *e)
     }
 
   } else {
-    next_CacheKey(&key, &doc->key);
-    f.single_fragment = doc->single_fragment();
-    doc_pos           = doc->prefix_len();
-    doc_len           = doc->total_len;
+    next_CacheKey(&key, &part.key);
+    f.single_fragment = part.has_whole_body();
+    doc_pos           = part.data_offset;
+    doc_len           = part.object_size;
   }
 
   if (dbg_ctl_cache_read.on()) { // amc debug
     char xt[CRYPTO_HEX_SIZE], yt[CRYPTO_HEX_SIZE];
-    DbgPrint(dbg_ctl_cache_read, "CacheReadStartHead - read %s target %s - %s %d of %" PRId64 " bytes, %d fragments",
-             doc->key.toHexStr(xt), key.toHexStr(yt), f.single_fragment ? "single" : "multi", doc->len, doc->total_len,
+    DbgPrint(dbg_ctl_cache_read, "CacheReadStartHead - read %s target %s - %s %u of %" PRIu64 " bytes, %d fragments",
+             part.key.toHexStr(xt), key.toHexStr(yt), f.single_fragment ? "single" : "multi", part.data_size, part.object_size,
              alternate.frag_offset_count());
   }
   // the first fragment might have been gc'ed. Make sure the first
@@ -1114,7 +1091,7 @@ CacheVC::openReadStartHead(int event, Event *e)
     f.hit_evacuate = 1;
   }
 
-  first_buf = buf;
+  head_part = part;
   goto Lsuccess;
 
 Lremove:
@@ -1139,8 +1116,7 @@ Lookup:
   _action.call_back(CACHE_EVENT_LOOKUP, nullptr);
   return free_CacheVC(this);
 Learliest:
-  first_buf    = buf;
-  buf          = nullptr;
+  head_part    = std::exchange(part, Fragment{});
   earliest_key = key;
   earliest_ref = FragmentRef{};
   SET_HANDLER(&CacheVC::openReadStartEarliest);

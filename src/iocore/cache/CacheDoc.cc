@@ -22,49 +22,67 @@
  */
 
 #include "P_CacheDoc.h"
+#include "FragmentEngine.h"
 
-#include "iocore/eventsystem/IOBuffer.h"
+#include "iocore/cache/CacheDefs.h"
 
 #include "tscore/ink_hrtime.h"
 
-#include <cstring>
+#include <utility>
 
-namespace
+uint32_t
+Doc::size_for(FragmentWrite const &write)
 {
-
-char *
-iobufferblock_memcpy(char *p, int len, IOBufferBlock const *ab, int offset)
-{
-  IOBufferBlock const *b = ab;
-  while (b && len >= 0) {
-    char *start      = b->_start;
-    char *end        = b->_end;
-    int   max_bytes  = end - start;
-    max_bytes       -= offset;
-    if (max_bytes <= 0) {
-      offset = -max_bytes;
-      b      = b->next.get();
-      continue;
-    }
-    int bytes = len;
-    if (bytes >= max_bytes) {
-      bytes = max_bytes;
-    }
-    ::memcpy(p, start + offset, bytes);
-    p      += bytes;
-    len    -= bytes;
-    b       = b->next.get();
-    offset  = 0;
-  }
-  return p;
+  return sizeof(Doc) + write.header_size + write.data_size;
 }
 
-} // namespace
-
 void
-Doc::set_data(int const len, IOBufferBlock const *block, int const offset)
+Doc::fill(FragmentWrite const &write)
 {
-  iobufferblock_memcpy(this->data(), len, block, offset);
+  this->magic        = DOC_MAGIC;
+  this->len          = size_for(write);
+  this->total_len    = write.object_size;
+  this->first_key    = write.object_key;
+  this->key          = write.key;
+  this->hlen         = write.header_size;
+  this->doc_type     = write.type;
+  this->v_major      = CACHE_DB_MAJOR_VERSION;
+  this->v_minor      = CACHE_DB_MINOR_VERSION;
+  this->unused       = 0; // force this for forward compatibility.
+  this->sync_serial  = 0;
+  this->write_serial = 0;
+  this->checksum     = DOC_NO_CHECKSUM;
+  if (write.pin_time) {
+    this->pin(write.pin_time);
+  } else {
+    this->unpin();
+  }
+  write.copy_header(this->hdr());
+  write.copy_data(this->data());
+}
+
+Fragment
+Doc::in(Ptr<IOBufferData> block)
+{
+  Doc const *doc = reinterpret_cast<Doc const *>(block->data());
+  Fragment   fragment;
+  fragment.object_key    = doc->first_key;
+  fragment.key           = doc->key;
+  fragment.type          = static_cast<CacheFragType>(doc->doc_type);
+  fragment.object_size   = doc->total_len;
+  fragment.header_offset = sizeof(Doc);
+  fragment.header_size   = doc->hlen;
+  fragment.data_offset   = doc->prefix_len();
+  fragment.data_size     = doc->data_len();
+  fragment.block         = std::move(block);
+  return fragment;
+}
+
+bool
+Doc::decode_alternates(Ptr<IOBufferData> const &block)
+{
+  Doc const *doc = reinterpret_cast<Doc const *>(block->data());
+  return in(block).decode_alternates(ts::VersionNumber(doc->v_major, doc->v_minor));
 }
 
 void

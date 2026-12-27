@@ -237,7 +237,6 @@ new_CacheVC(Continuation *cont)
   ink_assert(c->trigger == nullptr);
   static DbgCtl dbg_ctl{"cache_new"};
   Dbg(dbg_ctl, "new %p", c);
-  dir_clear(&c->dir);
   return c;
 }
 
@@ -278,10 +277,10 @@ free_CacheVC(CacheVC *cont)
   cont->_action.cancelled = 0;
   cont->_action.mutex.clear();
   cont->mutex.clear();
-  cont->buf.clear();
-  cont->first_buf.clear();
+  cont->part.clear();
+  cont->head_part.clear();
   ink_assert(!cont->fragment_read.is_waiting());
-  cont->fragment_read.buf.clear();
+  cont->fragment_read.found.clear();
   ink_assert(cont->fragment_write.status != StoreStatus::WAITING);
   cont->fragment_write.data.clear();
   cont->blocks.clear();

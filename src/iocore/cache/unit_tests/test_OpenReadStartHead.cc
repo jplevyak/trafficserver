@@ -274,7 +274,7 @@ make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::funct
   REQUIRE(info.marshal(doc->hdr(), hlen) == hlen);
   info.destroy();
   if (!is_as_on_disk) {
-    REQUIRE(CacheVC::unmarshal_alternates(doc, data));
+    REQUIRE(Doc::decode_alternates(data));
   }
   return data;
 }
@@ -319,7 +319,7 @@ make_missing_bodies_doc(CacheKey const &first_key)
   doc->len       = sizeof(Doc) + hlen;
   doc->total_len = 0;
   REQUIRE(alternates.marshal(doc->hdr(), hlen) == hlen);
-  REQUIRE(CacheVC::unmarshal_alternates(doc, data));
+  REQUIRE(Doc::decode_alternates(data));
   return data;
 }
 

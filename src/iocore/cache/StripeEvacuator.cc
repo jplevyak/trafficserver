@@ -139,15 +139,14 @@ StripeEvacuator::_body_size()
   if (_head.status != FragmentStatus::FOUND) {
     return -1;
   }
-  Doc                       *doc   = reinterpret_cast<Doc *>(_head.buf->data());
-  CacheAlternateCodec const *codec = alternate_codec(doc->doc_type);
-  if (!codec || !doc->hlen) {
+  Fragment const &head = _head.found;
+  if (!has_alternates(head.type) || !head.header_size) {
     CacheKey next_key;
-    next_CacheKey(&next_key, &doc->key);
-    return next_key == earliest_key ? static_cast<int64_t>(doc->total_len) : -1;
+    next_CacheKey(&next_key, &head.key);
+    return next_key == earliest_key ? static_cast<int64_t>(head.object_size) : -1;
   }
   CacheAlternateVector alternates;
-  if (alternates.attach(*codec, doc->hdr(), doc->hlen) != doc->hlen) {
+  if (!head.load_alternates(alternates)) {
     Note("bad vector detected during evacuation");
     return -1;
   }
@@ -160,7 +159,7 @@ StripeEvacuator::_head_read(int /* event ATS_UNUSED */, void * /* data ATS_UNUSE
 {
   ink_assert(_stripe->mutex->thread_holding == this_ethread());
   _size = this->_body_size();
-  _head.buf.clear();
+  _head.found.clear();
   _head.status = FragmentStatus::NONE;
   DDbg(dbg_ctl_cache_evac, "body %X has %" PRId64 " bytes, %" PRId64 " moved", earliest_key.slice32(0), _size, _body_moved);
   if (_size >= 0 && _size != _body_moved) {

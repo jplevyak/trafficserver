@@ -41,6 +41,8 @@
 class FakeVC : public CacheVC
 {
 public:
+  Ptr<IOBufferData> buf; ///< The memory that @c blocks is in.
+
   FakeVC()
   {
     this->buf    = new_IOBufferData(iobuffer_size_to_index(1024, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
@@ -101,7 +103,6 @@ public:
   {
     SET_HANDLER(&WaitingVC::handle_call);
     this->stripe = stripe;
-    this->dir    = *stripe->directory.dir;
   }
 
   void
