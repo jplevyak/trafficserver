@@ -431,13 +431,15 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
   StripeSM *stripe = key_to_stripe(key, hostname);
   // An object that is absent needs no CacheVC.
   FragmentRead fragment_read;
-  fragment_read.key = *key;
-  if (!stripe->open_dir.may_be_open(*key) && stripe->fragments->try_read(fragment_read) &&
-      fragment_read.status == FragmentStatus::ABSENT && !stripe->open_dir.may_be_open(*key)) {
+  fragment_read.key      = *key;
+  uint64_t const writers = stripe->open_dir.writers_of(*key);
+  if (!OpenDir::is_any(writers) && stripe->fragments->try_read(fragment_read) && fragment_read.status == FragmentStatus::ABSENT &&
+      stripe->open_dir.writers_of(*key) == writers) {
     return fail_open_read(cont, stripe);
   }
   CacheVC *c       = new_read_vc(cont, key, type, stripe);
   c->fragment_read = std::move(fragment_read);
+  c->writers_seen  = writers;
   return c->handleEvent(EVENT_INTERVAL, nullptr) == EVENT_DONE ? ACTION_RESULT_DONE : &c->_action;
 }
 
@@ -588,13 +590,15 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheReadPolicy *polic
   StripeSM *stripe = key_to_stripe(key, hostname, volume_host_rec);
   // An object that is absent needs no CacheVC.
   FragmentRead fragment_read;
-  fragment_read.key = *key;
-  if (!stripe->open_dir.may_be_open(*key) && stripe->fragments->try_read(fragment_read) &&
-      fragment_read.status == FragmentStatus::ABSENT && !stripe->open_dir.may_be_open(*key)) {
+  fragment_read.key      = *key;
+  uint64_t const writers = stripe->open_dir.writers_of(*key);
+  if (!OpenDir::is_any(writers) && stripe->fragments->try_read(fragment_read) && fragment_read.status == FragmentStatus::ABSENT &&
+      stripe->open_dir.writers_of(*key) == writers) {
     return fail_open_read(cont, stripe);
   }
   CacheVC *c          = new_read_vc(cont, key, type, stripe);
   c->fragment_read    = std::move(fragment_read);
+  c->writers_seen     = writers;
   c->policy           = policy;
   c->f.tell_of_writer = 1;
   return c->handleEvent(EVENT_INTERVAL, nullptr) == EVENT_DONE ? ACTION_RESULT_DONE : &c->_action;

@@ -278,6 +278,7 @@ struct CacheVC : public CacheVConnection {
   // Give every new member in this region a default member initializer.
   VIO                   vio;
   FragmentRead          fragment_read;
+  uint64_t              writers_seen = 0; ///< What OpenDir::writers_of() was before @c fragment_read was asked for.
   FragmentWrite         fragment_write;
   FragmentRef           first_ref;    ///< The head that is being read.
   FragmentRef           earliest_ref; ///< The first fragment of the body that is being read or written.

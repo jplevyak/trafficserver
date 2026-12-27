@@ -97,11 +97,12 @@ key_for(TestStripe const &stripe, uint32_t bucket, uint32_t tag, uint32_t writer
 Presence
 look_up(StripeSM const &stripe, CacheKey const &key, Dir *found)
 {
-  if (stripe.open_dir.may_be_open(key)) {
+  uint64_t const writers = stripe.open_dir.writers_of(key);
+  if (OpenDir::is_any(writers)) {
     return Presence::UNKNOWN;
   }
   Presence const presence = stripe.find_entry(&key, found);
-  return presence == Presence::ABSENT && stripe.open_dir.may_be_open(key) ? Presence::UNKNOWN : presence;
+  return presence == Presence::ABSENT && stripe.open_dir.writers_of(key) != writers ? Presence::UNKNOWN : presence;
 }
 
 bool
@@ -199,6 +200,17 @@ TEST_CASE("A key with nothing stored or being written is absent")
     first.close();
     CHECK(!is_absent(sm, key));
     second.close();
+    CHECK(is_absent(sm, key));
+  }
+
+  SECTION("unless it was written since the reader looked for writers, though that writer has left")
+  {
+    uint64_t const before = sm.open_dir.writers_of(key);
+    Writer         writer{sm, key};
+    writer.open();
+    writer.close();
+    CHECK(!OpenDir::is_any(sm.open_dir.writers_of(key)));
+    CHECK(sm.open_dir.writers_of(key) != before);
     CHECK(is_absent(sm, key));
   }
 

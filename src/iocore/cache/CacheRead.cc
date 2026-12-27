@@ -1020,7 +1020,8 @@ CacheVC::openReadStartHead(int event, Event *e)
     stripe->fragments->cancel(fragment_read);
     return free_CacheVC(this);
   }
-  if (fragment_read.status == FragmentStatus::NONE && !f.read_from_writer_called && stripe->open_dir.may_be_open(key)) {
+  uint64_t const writers = stripe->open_dir.writers_of(key);
+  if (fragment_read.status == FragmentStatus::NONE && !f.read_from_writer_called && OpenDir::is_any(writers)) {
     STRIPE_TRY_LOCK(lock, stripe, mutex->thread_holding);
     if (!lock.is_locked()) {
       f.tell_of_writer = 0;
@@ -1040,14 +1041,17 @@ CacheVC::openReadStartHead(int event, Event *e)
       return handleEvent(EVENT_IMMEDIATE, nullptr);
     }
   }
+  if (fragment_read.status == FragmentStatus::NONE) {
+    writers_seen = writers;
+  }
   if (!this->read_fragment(key, FragmentKind::HEAD)) {
     f.tell_of_writer = 0;
     return EVENT_CONT;
   }
   if (fragment_read.status != FragmentStatus::FOUND) {
-    // A writer can have come since that was looked for, and have removed the head.
+    // A writer can have come since that was looked for, and have replaced the head, and even have left.
     if (fragment_read.status == FragmentStatus::ABSENT && !f.looked_again && !f.read_from_writer_called &&
-        stripe->open_dir.may_be_open(key)) {
+        writers != writers_seen) {
       f.looked_again       = 1;
       fragment_read.status = FragmentStatus::NONE;
       return openReadStartHead(event, e);

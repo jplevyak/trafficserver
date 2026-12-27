@@ -271,8 +271,11 @@ enum class Presence {
 struct OpenDir final : public FragmentMoveListener {
   DLL<OpenDirEntry> bucket[OPEN_DIR_BUCKETS];
 
-  /// The number of entries whose key has each index_of() value. Changed with the stripe lock, read without.
-  std::atomic<uint32_t> occupancy[OPEN_DIR_OCCUPANCY]{};
+  /// For the keys that have each index_of() value, the number of entries, and above that how many there have ever been. Changed
+  /// with the stripe lock, read without.
+  std::atomic<uint64_t> occupancy[OPEN_DIR_OCCUPANCY]{};
+
+  static constexpr uint64_t ONE_MORE_EVER = uint64_t{1} << 32;
 
   static unsigned int
   index_of(const CryptoHash &key)
@@ -280,11 +283,29 @@ struct OpenDir final : public FragmentMoveListener {
     return key.slice32(3) % OPEN_DIR_OCCUPANCY;
   }
 
+  /** The writers that an object can have and has had. Needs no lock, and counts those of some other objects too.
+
+      A writer can come, change the entries of the object and leave, all between two calls. So only if this is the same after a
+      look at the directory was there no writer all along.
+   */
+  uint64_t
+  writers_of(const CryptoHash &key) const
+  {
+    return occupancy[index_of(key)].load(std::memory_order_acquire);
+  }
+
+  /// Whether there were any writers when @a writers was got from writers_of().
+  static bool
+  is_any(uint64_t writers)
+  {
+    return writers % ONE_MORE_EVER != 0;
+  }
+
   /// Whether an object can have writers. Needs no lock, and is @c true for some that have none.
   bool
   may_be_open(const CryptoHash &key) const
   {
-    return occupancy[index_of(key)].load(std::memory_order_acquire) != 0;
+    return is_any(this->writers_of(key));
   }
 
   int           open_write(CacheVC *c, int allow_if_writers, int max_writers);
