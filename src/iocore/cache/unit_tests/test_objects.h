@@ -125,8 +125,9 @@ public:
 
   /// Whether what was started is done, and the cache too.
   bool
-  is_done() const
+  is_done()
   {
+    SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
     return last_event != 0 && !stripe()->open_dir.may_be_open(key.hash);
   }
 
@@ -138,8 +139,9 @@ public:
 
   /// Whether the writer waits for data.
   bool
-  is_open() const
+  is_open()
   {
+    SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
     return _vio != nullptr;
   }
 

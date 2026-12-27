@@ -1121,7 +1121,8 @@ StripeSM::evacuateDocReadDone(int event, Event *e)
       b->f.unused = 77;
       goto Ldone;
     }
-    doc_evacuator->earliest_key = ek->earliest_key;
+    // The first fragment of a body that is only held may yet be kept, and then the rest has to be known to follow it.
+    doc_evacuator->earliest_key = dir_head(&b->dir) ? doc->key : ek->earliest_key;
     DDbg(dbg_ctl_cache_evac, "evacuateDocReadDone key: %X earliest: %X", ek->key.slice32(0), ek->earliest_key.slice32(0));
     b->f.unused = 87;
   }
@@ -1187,10 +1188,11 @@ StripeSM::evacuateWrite(StripeEvacuator *evacuator, int event, Event *e)
   StripeWrite *write = &evacuator->write;
   write->size        = round_to_approx_size((reinterpret_cast<Doc *>(write->copy->data()))->len);
   this->_write_buffer.add_bytes_pending_aggregation(write->size);
-  /* insert the evacuator after all the other evacuators */
+  // After all the other evacuators, but heads go first. The first fragment of a body needs the head, and what is in the write
+  // buffer now can go over where that was.
   StripeWrite *cur   = this->_write_buffer.get_pending_writers().head;
   StripeWrite *after = nullptr;
-  for (; cur && !cur->write; cur = static_cast<StripeWrite *>(cur->link.next)) {
+  for (; cur && !cur->write && !evacuator->earliest_key.is_zero(); cur = static_cast<StripeWrite *>(cur->link.next)) {
     after = cur;
   }
   ink_assert(write->size <= AGG_SIZE);

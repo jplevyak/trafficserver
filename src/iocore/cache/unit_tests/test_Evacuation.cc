@@ -52,21 +52,24 @@ constexpr bool IS_CONCURRENT = true;
 /// What happens to the first fragment of the body, besides that it is to be kept.
 enum class Meanwhile {
   NOTHING,
-  LEFT_AS_READ,   ///< The only reader leaves, and only then is it to be kept, while the disk reads it to be moved.
-  LEFT_AS_QUEUED, ///< The same, while the copy waits for room in the write buffer.
+  LEFT_AS_READ,      ///< The only reader leaves, and only then is it to be kept, while the disk reads it to be moved.
+  LEFT_AS_READ_FULL, ///< The same, when the write buffer has no room for the copy.
+  LEFT_AS_QUEUED,    ///< The same, while the copy waits for room in the write buffer.
 };
 
 struct MoveCase {
   char const *description;
   int64_t     size;
   Meanwhile   meanwhile;
+  int         n_wasted; ///< How many copies are not used.
 };
 
 constexpr MoveCase MOVES[] = {
-  {"head",                                 SMALL, Meanwhile::NOTHING       },
-  {"head and body",                        LARGE, Meanwhile::NOTHING       },
-  {"the reader leaves while it is read",   LARGE, Meanwhile::LEFT_AS_READ  },
-  {"the reader leaves while it is queued", LARGE, Meanwhile::LEFT_AS_QUEUED},
+  {"head",                                            SMALL, Meanwhile::NOTHING,           0},
+  {"head and body",                                   LARGE, Meanwhile::NOTHING,           0},
+  {"the reader leaves while it is read",              LARGE, Meanwhile::LEFT_AS_READ,      0},
+  {"the reader leaves while it is read, and no room", LARGE, Meanwhile::LEFT_AS_READ_FULL, 0},
+  {"the reader leaves while it is queued",            LARGE, Meanwhile::LEFT_AS_QUEUED,    1},
 };
 
 /// Is told when a stripe has written its buffer to disk.
@@ -275,7 +278,7 @@ private:
     _pad();
     _then([&, this] {
       CAPTURE(test.description);
-      CHECK(ts::Metrics::Counter::load(cache_rsb.gc_frags_evacuated) - _n_moved == _n_fragments);
+      CHECK(ts::Metrics::Counter::load(cache_rsb.gc_frags_evacuated) - _n_moved == _n_fragments + test.n_wasted);
       CHECK(_find(object.key.hash, true) != _head.ref);
       if (_earliest) {
         CHECK(_find(_earliest_key, true) != _earliest);
@@ -295,20 +298,59 @@ private:
   {
     Dir const from = StripeEngine::entry_of(_earliest);
 
-    if (meanwhile == Meanwhile::LEFT_AS_READ) {
-      off_t const pos = _stripe->directory.header->write_pos;
+    if (meanwhile == Meanwhile::LEFT_AS_READ_FULL || meanwhile == Meanwhile::LEFT_AS_QUEUED) {
+      this->_fill_buffer();
+    }
+    if (meanwhile != Meanwhile::NOTHING) {
       _stripe->get_preserved_dirs().acquire(from, _earliest_key);
+    }
+    if (meanwhile == Meanwhile::LEFT_AS_READ || meanwhile == Meanwhile::LEFT_AS_READ_FULL) {
+      off_t const pos = _stripe->directory.header->write_pos;
       REQUIRE(_stripe->evac_range(pos, pos + EVACUATION_SIZE, !_stripe->directory.header->phase) < 0);
+    } else if (meanwhile == Meanwhile::LEFT_AS_QUEUED) {
+      int const nbytes       = dir_approx_size(&from);
+      _stripe->doc_evacuator = new StripeEvacuator(_stripe, from, nbytes);
+      REQUIRE(pread(_stripe->fd, _stripe->doc_evacuator->write.copy->data(), nbytes, _stripe->vol_offset(&from)) == nbytes);
+      _stripe->get_preserved_dirs().find(from)->f.done = 1;
+      _stripe->io.aiocb.aio_fildes                     = _stripe->fd;
+      _stripe->evacuateDocReadDone(AIO_EVENT_DONE, nullptr);
+      REQUIRE(_stripe->get_pending_writers().head);
+    }
+    if (meanwhile != Meanwhile::NOTHING) {
       _stripe->stripe_engine.release(_earliest);
+      REQUIRE(!_stripe->get_preserved_dirs().find(from));
     }
     _stripe->stripe_engine.keep(_earliest);
-    if (meanwhile == Meanwhile::LEFT_AS_QUEUED) {
-      int const nbytes    = dir_approx_size(&from);
-      auto     *evacuator = new StripeEvacuator(_stripe, from, nbytes);
-      REQUIRE(pread(_stripe->fd, evacuator->write.copy->data(), nbytes, _stripe->vol_offset(&from)) == nbytes);
-      evacuator->earliest_key = _earliest_key;
-      evacuator->handleEvent(AIO_EVENT_DONE, nullptr);
+  }
+
+  /// Leave less room in the write buffer than a full fragment needs. The caller has the stripe lock.
+  void
+  _fill_buffer()
+  {
+    constexpr uint32_t SIZE = 850 * 1024;
+
+    Ptr<IOBufferBlock> data = make_ptr(new_IOBufferBlock());
+    data->alloc(iobuffer_size_to_index(SIZE, MAX_BUFFER_SIZE_INDEX));
+    memset(data->start(), 'x', SIZE);
+    data->fill(SIZE);
+    Queue<StripeWrite, Continuation::Link_link> copied;
+    for (FragmentWrite &write : _filling) {
+      rand_CacheKey(&write.key);
+      write.object_key  = write.key;
+      write.kind        = FragmentKind::BODY;
+      write.data        = data;
+      write.data_size   = SIZE;
+      write.object_size = SIZE;
+      write.writer      = &_sleeper;
+      write.status      = StoreStatus::WAITING;
+      REQUIRE(_stripe->add_writer(new StripeWrite(_stripe, &write)));
     }
+    _stripe->aggregate_pending_writes(copied);
+    REQUIRE(!_stripe->get_pending_writers().head);
+    while (StripeWrite *write = copied.dequeue()) {
+      eventProcessor.schedule_imm(write, ET_CALL, AIO_EVENT_DONE);
+    }
+    REQUIRE(!_stripe->is_io_in_progress());
   }
 
   /// Have the head of @a object moved.
@@ -398,6 +440,7 @@ private:
   Sleeper                 _sleeper{this->mutex.get()};
   Flush                   _flush;
   FragmentRead            _head;
+  FragmentWrite           _filling[4]; ///< Goes to the write buffer, and is not published.
   FragmentRef             _earliest;
   CacheKey                _earliest_key;
   int                     _n_fragments      = 0;

@@ -96,9 +96,6 @@ StripeEvacuator::_copied(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED *
       }
       _stripe->directory.overwrite(&doc->key, _stripe, &to, &from);
     }
-  } else if (!b->evac_frags.key.fold()) {
-    // This waited for room in the write buffer, and the last reader left. Then the fragment was to be kept after all, for which
-    // it has another block. It has yet to be read for that one.
   } else if (b->f.evacuate_head) {
     // The first_key and the key of the first fragment of a body never have the same tag (see Cache::open_write), so the tag
     // tells which this is.
@@ -110,8 +107,19 @@ StripeEvacuator::_copied(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED *
       }
     } else {
       ink_assert(dir_compare_tag(&from, &doc->key));
-      ink_assert(b->earliest_evacuator == this);
-      _body_moved = doc->data_len();
+      if (b->f.moved) {
+        delete this;
+        return EVENT_DONE;
+      }
+      // This is not always the block that the fragment was read for. If the last reader left while this waited for room in the
+      // write buffer, and the fragment was to be kept after that, it has another, and maybe another evacuator. The rest of the
+      // body follows the first that gets here, so that takes the block.
+      b->f.moved                 = 1;
+      b->f.done                  = 1;
+      b->evac_frags.key          = earliest_key;
+      b->evac_frags.earliest_key = earliest_key;
+      b->earliest_evacuator      = this;
+      _body_moved                = doc->data_len();
       dir_lookaside_insert(b, _stripe, &to);
       _head.key           = doc->first_key;
       _head.kind          = FragmentKind::HEAD;
