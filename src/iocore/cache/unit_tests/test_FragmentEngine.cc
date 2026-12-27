@@ -2,7 +2,7 @@
 
   Reads objects whose fragments are stored by something other than a stripe.
 
-  @section license License
+  @par License
 
   Licensed to the Apache Software Foundation (ASF) under one
   or more contributor license agreements.  See the NOTICE file

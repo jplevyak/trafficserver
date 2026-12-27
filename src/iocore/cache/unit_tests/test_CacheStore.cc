@@ -2,7 +2,7 @@
 
   What every CacheStore must do, checked on the disk cache and on a store in memory.
 
-  @section license License
+  @par License
 
   Licensed to the Apache Software Foundation (ASF) under one
   or more contributor license agreements.  See the NOTICE file

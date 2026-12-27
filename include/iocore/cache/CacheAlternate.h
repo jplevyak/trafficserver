@@ -2,7 +2,7 @@
 
   The metadata of an alternate of a cached object, as the cache sees it.
 
-  @section license License
+  @par License
 
   Licensed to the Apache Software Foundation (ASF) under one
   or more contributor license agreements.  See the NOTICE file

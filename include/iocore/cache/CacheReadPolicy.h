@@ -2,7 +2,7 @@
 
   How a client wants a cached object to be read.
 
-  @section license License
+  @par License
 
   Licensed to the Apache Software Foundation (ASF) under one
   or more contributor license agreements.  See the NOTICE file
