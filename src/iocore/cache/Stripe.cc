@@ -229,7 +229,7 @@ Stripe::_shm_directory_is_valid() const
         continue;
       }
       // Same invariant Directory::insert() asserts. dir_valid() cannot stand in for it: an out-of-phase entry is bounded
-      // from below only, and CacheVC::handleRead() turns an out-of-stripe offset into a negative (so huge) read length.
+      // from below only, and StripeEngine::Load::wait() turns an out-of-stripe offset into a negative (so huge) read length.
       if (this->vol_offset(e) >= data_hi) {
         return false;
       }

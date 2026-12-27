@@ -430,7 +430,7 @@ TEST_CASE("A small stripe's directory validates with in-use entries", "[cache][s
   unlink_test_segments();
 }
 
-// A live entry's offset feeds CacheVC::handleRead, where an offset past the stripe truncates the read length to a negative
+// A live entry's offset feeds StripeEngine::Load::wait(), where an offset past the stripe truncates the read length to a negative
 // -- so huge unsigned -- value. dir_valid() is no help: an out-of-phase entry is bounded from below only.
 TEST_CASE("A directory entry starting past the stripe fails the attach gate", "[cache][shm]")
 {
@@ -453,7 +453,7 @@ TEST_CASE("A directory entry starting past the stripe fails the attach gate", "[
     REQUIRE(stripe.shm_directory_is_valid());
 
     // The last entry that still *starts* inside the stripe has to pass: its extent may legitimately overhang the end,
-    // which is exactly what handleRead's truncation is for, so bounding the extent would reject healthy directories.
+    // which is exactly what Load::wait()'s truncation is for, so bounding the extent would reject healthy directories.
     Dir *e = stripe.directory.dir;
     dir_set_offset(e, stripe.offset_to_vol_offset(stripe.skip + stripe.len) - 1);
     dir_set_head(e, 1);

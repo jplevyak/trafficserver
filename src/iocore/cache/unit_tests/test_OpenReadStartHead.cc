@@ -309,7 +309,7 @@ init_doc(Ptr<IOBufferData> &data, CacheKey const &first_key, CacheKey const &key
   return doc;
 }
 
-/** A single fragment HTTP doc, unmarshalled as handleReadDone leaves it. A negative content_length sends no header. edit, if
+/** A single fragment HTTP doc, unmarshalled as digest_fragment() leaves it. A negative content_length sends no header. edit, if
     set, changes the headers before they are marshalled. If is_as_on_disk then they are left marshalled. */
 Ptr<IOBufferData>
 make_http_doc(CacheKey const &first_key, int64_t content_length = -1, std::function<void(HTTPInfo &)> const &edit = {},

@@ -419,7 +419,7 @@ attach:
   len`` -- the same invariant ``Directory::insert()`` asserts. ``dir_valid()``
   cannot stand in for it: an in-phase entry is bounded above by ``write_pos``, but
   an out-of-phase one is bounded from *below* only (``vol_out_of_phase_valid``), so
-  a torn 40-bit offset passes. ``CacheVC::handleRead`` then computes an
+  a torn 40-bit offset passes. ``StripeEngine::Load::wait`` then computes an
   out-of-stripe ``aio_offset``, and its end truncation subtracts past zero into a
   ``size_t`` ``aio_nbytes`` of roughly 2^64 while the buffer it sizes from the same
   value comes back at the *smallest* index -- a read far larger than its

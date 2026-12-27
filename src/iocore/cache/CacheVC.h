@@ -137,10 +137,6 @@ struct CacheVC : public CacheVConnection {
   int  die();
   int  dead(int event, Event *e);
 
-  /// Disk completions pass an AIOCallback, lock retries an Event, and inline completions nullptr.
-  int  handleReadDone(int event, void *data);
-  int  handleRead(int event, Event *e);
-  bool load_from_ram_cache();
   /** Ask for a fragment, unless that was done already.
 
       @return @c true if there is an answer. If not then this will be called with @c FRAGMENT_EVENT_READ.
@@ -148,9 +144,6 @@ struct CacheVC : public CacheVConnection {
   bool read_fragment(CacheKey const &fragment_key, FragmentKind kind);
   /// Take the fragment that was found, so that the next can be asked for. Returns what names it.
   FragmentRef take_fragment();
-  bool        load_from_last_open_read_call();
-  bool        load_from_aggregation_buffer();
-  int         do_read_call(CacheKey *akey);
   /// Set up fragment_write from the state of this.
   void prepare_write();
   /** Store the fragment that the state of this describes.
@@ -257,7 +250,7 @@ struct CacheVC : public CacheVConnection {
   // These are variables that are always set to the correct values
   // before being used by the CacheVC
   CacheKey key, first_key, earliest_key, update_key;
-  Dir      dir, earliest_dir, overwrite_dir;
+  Dir      dir, earliest_dir;
   // end Region A
 
   // Start Region B
@@ -296,7 +289,6 @@ struct CacheVC : public CacheVConnection {
   StripeSM             *stripe         = nullptr;
   const Dir            *last_collision = nullptr;
   Event                *trigger        = nullptr;
-  CacheKey             *read_key       = nullptr;
   ContinuationHandler   save_handler;
   uint32_t              pin_in_cache = 0;
   ink_hrtime            start_time   = 0;

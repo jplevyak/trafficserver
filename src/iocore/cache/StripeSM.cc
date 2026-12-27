@@ -283,7 +283,7 @@ StripeSM::_clear_corrupt_dir_segments()
   const off_t max_offset = this->offset_to_vol_offset(skip + len - 1);
 
   // A directory torn by a crash can pass the magic and sync-serial checks yet hold links recovery cannot clean safely.
-  // CacheVC::handleRead() does not bound an entry offset, so an offset past the stripe gives a read past the stripe.
+  // StripeEngine::Load::wait() does not bound an entry offset, so an offset past the stripe gives a read past the stripe.
   if (int cleared = directory.clear_corrupt_segments(max_offset); cleared > 0) {
     Warning("cleared %d of %d cache directory segments with corrupt links or offsets on '%s'", cleared, directory.segments,
             hash_text.get());

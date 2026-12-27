@@ -131,12 +131,6 @@ private:
   FragmentMoveListener *_listener;
 };
 
-/** Decode the alternates of a document from a compressed RAM cache, which has them as they are on disk.
-
-    @return @c false if the document is corrupt.
- */
-bool decode_ram_copy(struct Doc *doc, Ptr<IOBufferData> &buf);
-
 /** Check a document that was read, decode its alternates, and add it to the RAM cache.
 
     A document that is not good is marked as corrupt. The caller has the stripe lock.

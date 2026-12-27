@@ -241,7 +241,7 @@ new_CacheVC(Continuation *cont)
 }
 
 inline int
-free_CacheVCCommon(CacheVC *cont)
+free_CacheVC(CacheVC *cont)
 {
   static DbgCtl dbg_ctl{"cache_free"};
   Dbg(dbg_ctl, "free %p", cont);
@@ -294,13 +294,6 @@ free_CacheVCCommon(CacheVC *cont)
 #ifdef DEBUG
   SET_CONTINUATION_HANDLER(cont, &CacheVC::dead);
 #endif
-  return EVENT_DONE;
-}
-
-inline int
-free_CacheVC(CacheVC *cont)
-{
-  free_CacheVCCommon(cont);
   THREAD_FREE(cont, cacheVConnectionAllocator, this_thread());
   return EVENT_DONE;
 }
@@ -338,16 +331,6 @@ CacheVC::callcont(int event)
     handleEvent(EVENT_IMMEDIATE, nullptr);
   }
   return EVENT_DONE;
-}
-
-inline int
-CacheVC::do_read_call(CacheKey *akey)
-{
-  doc_pos             = 0;
-  read_key            = akey;
-  io.aiocb.aio_nbytes = dir_approx_size(&dir);
-  PUSH_HANDLER(&CacheVC::handleRead);
-  return handleRead(EVENT_CALL, nullptr);
 }
 
 inline void

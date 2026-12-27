@@ -1,6 +1,6 @@
 /** @file
 
-  Unit tests for the Doc sanity checks in CacheVC::handleReadDone and the callers that honor them.
+  Unit tests for the Doc sanity checks in digest_fragment() and the callers that honor them.
 
   @section license License
 
@@ -60,19 +60,16 @@ dir_at_stripe_start()
 }
 
 void
-init_vc_for_reading(FakeVC &vc, StripeSM &stripe, Dir const &dir, CacheKey &key)
+init_vc_for_reading(FakeVC &vc, StripeSM &stripe, Dir const &dir)
 {
-  vc.mutex    = new_ProxyMutex();
-  vc.stripe   = &stripe;
-  vc.dir      = dir;
-  vc.read_key = &key;
-  vc.buf      = new_IOBufferData(iobuffer_size_to_index(BUFFER_SIZE, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
+  vc.mutex  = new_ProxyMutex();
+  vc.stripe = &stripe;
+  vc.dir    = dir;
+  vc.buf    = new_IOBufferData(iobuffer_size_to_index(BUFFER_SIZE, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
   std::memset(vc.buf->data(), 0, BUFFER_SIZE);
-  // Keeps the RAM cache, which this harness does not build, out of the path.
-  vc.vio.op = VIO::NONE;
 }
 
-// Non-HTTP and unchecksummed, so handleReadDone never interprets the bytes after the Doc header.
+// Non-HTTP and unchecksummed, so digest_fragment() never interprets the bytes after the Doc header.
 Doc *
 make_doc(FakeVC &vc, CacheKey const &key, uint32_t len, uint32_t hlen)
 {
@@ -90,16 +87,12 @@ make_doc(FakeVC &vc, CacheKey const &key, uint32_t len, uint32_t hlen)
   return doc;
 }
 
-// Stands in for do_read_call + a completed AIO: the pushed handler is what handleReadDone pops on the way out.
+// Stands in for a read of the disk that is done.
 void
-run_read_done(FakeVC &vc, std::size_t nbytes)
+digest_read(FakeVC &vc, CacheKey const &key, std::size_t nbytes)
 {
-  vc.io.aiocb.aio_nbytes = nbytes;
-  vc.io.aio_result       = static_cast<int64_t>(nbytes);
-  vc.save_handler        = vc.handler;
-
-  SCOPED_MUTEX_LOCK(lock, vc.mutex, this_ethread());
-  vc.handleReadDone(AIO_EVENT_DONE, &vc.io);
+  SCOPED_MUTEX_LOCK(lock, vc.stripe->mutex, this_ethread());
+  digest_fragment(vc.stripe, vc.dir, key, nbytes, vc.buf, 0, false, false);
 }
 
 struct BoundaryCase {
@@ -130,7 +123,7 @@ constexpr std::array<BoundaryCase, 10> boundary_cases = {
 
 } // namespace
 
-TEST_CASE("handleReadDone checks Doc lengths at the 4K boundary", "[cache][read]")
+TEST_CASE("digest_fragment checks Doc lengths at the 4K boundary", "[cache][read]")
 {
   BoundaryCase c = GENERATE(from_range(boundary_cases));
   INFO("read " << c.nbytes << " len " << c.len << " hlen " << c.hlen);
@@ -148,10 +141,10 @@ TEST_CASE("handleReadDone checks Doc lengths at the 4K boundary", "[cache][read]
   REQUIRE(stripe.dir_valid(&dir));
 
   FakeVC vc;
-  init_vc_for_reading(vc, stripe, dir, key);
+  init_vc_for_reading(vc, stripe, dir);
 
   Doc *doc = make_doc(vc, key, c.len, c.hlen);
-  run_read_done(vc, c.nbytes);
+  digest_read(vc, key, c.nbytes);
   CHECK(doc->magic == (c.corrupt ? DOC_CORRUPT : DOC_MAGIC));
 }
 
@@ -177,7 +170,7 @@ constexpr std::array<CollisionCase, 3> collision_cases = {
 
 } // namespace
 
-TEST_CASE("handleReadDone leaves an unfit Doc that is not ours as a collision", "[cache][read]")
+TEST_CASE("digest_fragment leaves an unfit Doc that is not ours as a collision", "[cache][read]")
 {
   CollisionCase c = GENERATE(from_range(collision_cases));
   INFO("len " << c.len << (c.ours ? " ours" : " not ours"));
@@ -198,11 +191,11 @@ TEST_CASE("handleReadDone leaves an unfit Doc that is not ours as a collision", 
   other.b[0]     = 0x4321;
 
   FakeVC vc;
-  init_vc_for_reading(vc, stripe, dir, key);
+  init_vc_for_reading(vc, stripe, dir);
 
   Doc *doc      = make_doc(vc, c.ours ? key : other, c.len, 8);
   doc->doc_type = CACHE_FRAG_TYPE_HTTP;
-  run_read_done(vc, 4096);
+  digest_read(vc, key, 4096);
   CHECK(doc->magic == (c.corrupt ? DOC_CORRUPT : DOC_MAGIC));
 }
 
@@ -255,7 +248,7 @@ TEST_CASE("openWriteOverwrite keeps a corrupt Doc out of first_buf", "[cache][wr
   REQUIRE(stripe.dir_valid(&dir));
 
   FakeVC vc;
-  init_vc_for_reading(vc, stripe, dir, key);
+  init_vc_for_reading(vc, stripe, dir);
   vc.first_key = key;
 
   OpenDirEntry od{};
