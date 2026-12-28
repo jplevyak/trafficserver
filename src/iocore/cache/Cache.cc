@@ -307,6 +307,7 @@ new_engine(CacheVol const &cp)
       .average_size = cp.avg_obj_size > 0 ? cp.avg_obj_size : cache_config_min_average_object_size,
       .target_size  = static_cast<uint32_t>(std::max(cp.fragment_size, 0)),
       .failure_path = failure_path(cp.path),
+      .can_pin      = cache_config_permit_pinning != 0,
       .on_failure   = CacheProcessor::engine_failed,
     });
   }

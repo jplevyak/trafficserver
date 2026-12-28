@@ -29,9 +29,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 #include <fcntl.h>
@@ -41,7 +44,7 @@ namespace
 {
 DbgCtl dbg_ctl_cache_hashdb{"cache_hashdb"};
 
-constexpr uint32_t RECORD_MAGIC     = 0x46524147;
+constexpr uint32_t RECORD_MAGIC     = 0x46524148;      ///< Has to change if the Record does.
 constexpr uint32_t MAX_SIZE         = 2 * 1024 * 1024; ///< Of the data in a fragment.
 constexpr uint64_t BUFFER_SIZE      = 4 * 1024 * 1024; ///< Of the database, which limits a fragment with its header.
 constexpr int      N_THREADS        = 32;              ///< So this many reads at once.
@@ -70,6 +73,7 @@ struct HashDbEngine::Record {
   uint32_t data_size;
   uint32_t type;
   uint32_t has_alternates;
+  int64_t  pinned_until; ///< In seconds since 1970, or 0.
 
   /// What the database returns need not be aligned.
   static Record
@@ -91,6 +95,17 @@ struct HashDbEngine::Record {
   size() const
   {
     return sizeof(Record) + this->data_offset() + data_size;
+  }
+
+  /// Whether a value that the database has is to be kept.
+  static bool
+  is_pinned(std::span<uint8_t const> value)
+  {
+    if (value.size() < sizeof(Record)) {
+      return false;
+    }
+    Record const record = copy_of(value.data());
+    return record.magic == RECORD_MAGIC && record.pinned_until > ink_get_hrtime() / HRTIME_SECOND;
   }
 };
 
@@ -153,6 +168,120 @@ private:
   Hits                _hits;
 };
 
+/** Goes over what the database has on behalf of a scan.
+
+    The database reads a part at a time, which a thread of its own waits for. That thread has this to itself until it is done, and
+    otherwise the lock of the reader is needed.
+ */
+class HashDbEngine::Walk : public Continuation
+{
+public:
+  Walk(HashDbEngine *engine, FragmentScan *scan)
+    : Continuation(scan->reader->mutex.get()), _engine(engine), _scan(scan), _thread(this_ethread())
+  {
+    SET_HANDLER(&Walk::_loaded);
+    // Those that the database may not have yet.
+    std::lock_guard lock{engine->_mutex};
+    for (auto const &[key, change] : engine->_changes) {
+      if (_is_head(change.value.get(), key)) {
+        heads.push_back(change.value);
+        _early.insert(key);
+      }
+    }
+  }
+
+  /// Have the next heads read. @return @c false if there are no more.
+  bool
+  load()
+  {
+    std::shared_lock open{_engine->_open_mutex};
+    if (_is_over || !_engine->_is_open) {
+      return false;
+    }
+    _is_loading = true;
+    _engine->_db->thread_pool_->add_job(
+      [](void *data) -> void * {
+        auto *walk = static_cast<Walk *>(data);
+        walk->_load();
+        walk->_thread->schedule_imm(walk);
+        return nullptr;
+      },
+      this);
+    return true;
+  }
+
+  void
+  cancel()
+  {
+    _scan = nullptr;
+    if (!_is_loading) {
+      delete this;
+    }
+  }
+
+  std::deque<ValuePtr> heads; ///< That were read and the scan has yet to come to.
+
+private:
+  static bool
+  _is_head(Value const *value, CacheKey const &key)
+  {
+    return value && value->record().has_alternates && value->record().header_size && value->record().object_key == key;
+  }
+
+  void
+  _load()
+  {
+    std::shared_lock open{_engine->_open_mutex}; // The database cannot be closed during this.
+    if (_engine->_is_open && !_values) {
+      _values = _engine->_db->start_scan();
+    }
+    Hits      hits;
+    int const result = _engine->_is_open && _values ? _engine->_db->scan(*_values, hits) : -1;
+    if (result < 0 && _engine->_is_open) {
+      Warning("a scan of the hashdb database %s ended early, as that cannot be read", _engine->_options.path.c_str());
+    }
+    _is_over = result != 0;
+    for (HashDB::Extent const &hit : hits) {
+      if (hit.len < sizeof(Record)) {
+        continue;
+      }
+      Record const          record = Record::copy_of(hit.data);
+      std::vector<uint64_t> keys;
+      if (record.magic != RECORD_MAGIC || record.size() != hit.len || !record.has_alternates || !record.header_size ||
+          _early.contains(record.object_key) || _engine->_db->get_keys(hit.data, keys) != 0 ||
+          std::ranges::find(keys, db_key(record.object_key)) == keys.end()) {
+        continue;
+      }
+      auto value  = std::make_shared<Value>();
+      value->size = hit.len;
+      value->bytes.reset(new char[hit.len]);
+      std::memcpy(value->bytes.get(), hit.data, hit.len);
+      heads.push_back(std::move(value));
+    }
+    _engine->_free(hits);
+  }
+
+  int
+  _loaded(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+  {
+    _is_loading = false;
+    if (!_scan) {
+      delete this;
+      return EVENT_DONE;
+    }
+    Continuation *reader = _scan->reader;
+    return _engine->next(*_scan) ? reader->handleEvent(FRAGMENT_EVENT_READ, nullptr) : EVENT_DONE; // This can be deleted by now.
+  }
+
+  HashDbEngine                         *_engine;
+  FragmentScan                         *_scan;
+  EThread                              *_thread;
+  std::shared_ptr<HashDB::Scan>         _values;
+  std::unordered_set<CacheKey, KeyHash> _early; ///< Of the heads that this started with.
+  bool                                  _is_loading = false;
+  bool                                  _is_over    = false;
+};
+
 HashDbEngine::HashDbEngine(Options options)
   : _options(std::move(options)), _db(HashDB::create()), _last_id(static_cast<uint64_t>(ink_get_hrtime()))
 {
@@ -170,6 +299,9 @@ HashDbEngine::HashDbEngine(Options options)
   _db->concurrency_         = N_THREADS;
   _db->io_uring_threads_    = 0; // That is for many reads at once.
   _db->init_data_per_index_ = std::max(_options.average_size / 3, MIN_INDEX_SHARE);
+  if (_options.can_pin) {
+    _db->keep_ = Record::is_pinned;
+  }
   std::error_code error;
   bool const has_old_objects = !_options.failure_path.empty() && (std::filesystem::exists(_options.failure_path, error) || error);
   if (has_old_objects) {
@@ -303,6 +435,7 @@ HashDbEngine::store(FragmentWrite &write)
   record.data_size      = write.data_size;
   record.type           = write.type;
   record.has_alternates = write.alternates != nullptr;
+  record.pinned_until   = write.pin_time ? ink_get_hrtime() / HRTIME_SECOND + write.pin_time : 0;
   // The database adds something to each value, which is less than its smallest block.
   if (_has_failed || record.size() + STORE_BLOCK_SIZE > BUFFER_SIZE) {
     return true;
@@ -409,14 +542,41 @@ HashDbEngine::may_have(CacheKey const &key)
 bool
 HashDbEngine::next(FragmentScan &scan)
 {
-  scan.status = FragmentStatus::ABSENT;
-  scan.ref    = {};
+  auto *walk = static_cast<Walk *>(scan.pending);
+  if (!walk) {
+    scan.pending = walk = new Walk(this, &scan);
+  }
+  while (!walk->heads.empty() && !_has_failed) {
+    ValuePtr value = std::move(walk->heads.front());
+    walk->heads.pop_front();
+    if (this->_find_head(value) && _describe(value->bytes.get(), scan.found)) {
+      Record const &record = value->record();
+      scan.status          = FragmentStatus::FOUND;
+      scan.key             = record.object_key;
+      scan.ref             = {
+                    .words = {record.id, 0}
+      };
+      return true;
+    }
+  }
+  scan.found.clear();
+  scan.ref = {};
+  if (!_has_failed && walk->load()) {
+    scan.status = FragmentStatus::WAITING;
+    return false;
+  }
+  walk->cancel();
+  scan.pending = nullptr;
+  scan.status  = FragmentStatus::ABSENT;
   return true;
 }
 
 void
 HashDbEngine::cancel(FragmentScan &scan)
 {
+  if (scan.pending) {
+    static_cast<Walk *>(std::exchange(scan.pending, nullptr))->cancel();
+  }
   scan.status = FragmentStatus::NONE;
 }
 
@@ -472,6 +632,28 @@ HashDbEngine::_find_for_writer(CacheKey const &key, ValuePtr &value) const
     }
   }
   return Known::YES;
+}
+
+/** Find out what has become of a head that the database had.
+
+    @param[in,out] value The head, which is replaced by a newer one.
+    @return Whether there still is one.
+ */
+bool
+HashDbEngine::_find_head(ValuePtr &value) const
+{
+  std::lock_guard lock{_mutex};
+  Record const   &record = value->record();
+  auto const      spot   = _changes.find(record.object_key);
+  if (spot == _changes.end()) {
+    return true;
+  }
+  Change const &change = spot->second;
+  if (change.value) {
+    value = change.value;
+    return value->record().has_alternates && value->record().header_size;
+  }
+  return !change.is_all_removed && std::ranges::find(change.removed, record.id) == change.removed.end();
 }
 
 HashDbEngine::ValuePtr

@@ -120,7 +120,9 @@ For :code:`volumes` the keys are
 |                  |             | *  ``memory`` keeps them in memory only, so they are lost in a restart. Once the volume is full the     |
 |                  |             |    objects that were not used for longest are lost.                                                     |
 |                  |             | *  ``hashdb`` keeps them in a database in one file or device. This is experimental, and is only there   |
-|                  |             |    if |TS| was built with ``ENABLE_HASHDB``. Pinning and cache scans do not work with it.               |
+|                  |             |    if |TS| was built with ``ENABLE_HASHDB``. With :ts:cv:`proxy.config.cache.permit.pinning` it reads  |
+|                  |             |    everything once more before it is lost. Pinned objects can still be lost if they need more than      |
+|                  |             |    about half of the volume, or if more is written than the disk can also read.                         |
 |                  |             |                                                                                                         |
 |                  |             | All but ``stripe`` need an absolute ``size`` of at least 128M, which is no part of the spans, and       |
 |                  |             | cannot have ``spans``. The ``ram_cache`` keys do not apply to ``memory``.                               |

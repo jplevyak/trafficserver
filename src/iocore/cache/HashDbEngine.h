@@ -44,9 +44,10 @@
     out what it has, and can do things in any order. So this has what was changed in memory until the database has it too, which
     makes a change visible at once. Only one thread at a time changes what the database has for a key.
 
-    The database has a cache's idea of what to keep: what is read when it is old is written again, and the rest is lost. It cannot
-    be told to keep a fragment, so pins are ignored. It cannot be walked either, so a scan finds nothing. A write that is to be
-    synced is flushed when the database gets it, but nobody waits for that.
+    The database has a cache's idea of what to keep: what is read when it is old is written again, and the rest is lost. It asks
+    about each value that it is about to lose, and those that are pinned are written again too. That is as well as can be done, so
+    some are lost if they are more than about half of what there is room for, or if writes are faster than the disk can read. A
+    write that is to be synced is flushed when the database gets it, but nobody waits for that.
  */
 class HashDbEngine final : public FragmentEngine
 {
@@ -64,6 +65,8 @@ public:
         noted.
      */
     std::string failure_path{};
+
+    bool can_pin = false; ///< Whether pins count. If so then everything is read once more before it is lost.
 
     /// Is called once if it breaks after it was opened, by a thread of the database.
     std::function<void()> on_failure{};
@@ -94,6 +97,7 @@ public:
 
 private:
   class Load;
+  class Walk;
   struct Record;
   using Hits = std::vector<HashDB::Extent>;
 
@@ -152,6 +156,7 @@ private:
   void _note_failure() const;
   void _start_writing(CacheKey const &key);
   void _free(Hits const &hits) const;
+  bool _find_head(ValuePtr &value) const;
 
   static bool        _describe(char const *bytes, Fragment &fragment);
   static void const *_newest(Hits const &hits, CacheKey const &key, uint32_t &size);

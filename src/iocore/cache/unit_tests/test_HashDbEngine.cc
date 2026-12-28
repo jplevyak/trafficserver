@@ -29,10 +29,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <csignal>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -45,11 +47,12 @@
 int  cache_vols           = 1;
 bool reuse_existing_cache = false;
 
+extern void register_cache_stats(CacheStatsBlock *rsb, std::string const &prefix);
+
 namespace
 {
 constexpr int64_t  DB_SIZE   = 128 * 1024 * 1024;
 constexpr uint32_t DATA_SIZE = 10 * 1000;
-constexpr bool     HAS_SCAN  = false;
 
 /// A path for a database, which is deleted at the end.
 class TempPath
@@ -65,6 +68,7 @@ public:
                                                                 .size         = DB_SIZE,
                                                                 .average_size = 8000,
                                                                 .failure_path = failure_path(),
+                                                                .can_pin      = true,
                                                                 .on_failure   = std::move(on_failure)});
   }
 
@@ -96,13 +100,20 @@ make_key(uint64_t n)
 }
 
 FragmentRef
-store(HashDbEngine &engine, CacheKey const &object_key, CacheKey const &key, char fill)
+store(HashDbEngine &engine, CacheKey const &object_key, CacheKey const &key, char fill, uint32_t pin_time = 0,
+      CacheAlternateVector *alternates = nullptr)
 {
   FragmentWrite write;
   write.object_key = object_key;
   write.key        = key;
-  write.kind       = FragmentKind::BODY;
-  write.data       = make_ptr(new_IOBufferBlock());
+  write.kind       = alternates ? FragmentKind::HEAD : FragmentKind::BODY;
+  write.pin_time   = pin_time;
+  if (alternates) {
+    write.type        = CACHE_FRAG_TYPE_HTTP;
+    write.alternates  = alternates;
+    write.header_size = alternates->marshal_length();
+  }
+  write.data = make_ptr(new_IOBufferBlock());
   write.data->alloc(BUFFER_SIZE_INDEX_FOR_XMALLOC_SIZE(DATA_SIZE));
   std::memset(write.data->start(), fill, DATA_SIZE);
   write.data->fill(DATA_SIZE);
@@ -189,6 +200,90 @@ get(HashDbEngine &engine, CacheKey const &key, FragmentRef *ref = nullptr)
   REQUIRE(read.found.data_size == DATA_SIZE);
   CHECK(read.found.data()[0] == read.found.data()[DATA_SIZE - 1]);
   return read.found.data()[0];
+}
+
+/// Store and publish a head with one alternate, for the key that is made of @a n.
+FragmentRef
+add_head(HashDbEngine &engine, uint64_t n)
+{
+  CacheAlternateVector alternates;
+  HTTPInfo             info;
+  info.create();
+  build_hdrs(info, "http://www.example.com/");
+  CacheAlternate const alternate = http_alternate(info);
+  alternates.insert(&alternate);
+  CacheKey const    key = make_key(n);
+  FragmentRef const ref = store(engine, key, make_key(~n), 'h', 0, &alternates);
+  REQUIRE(publish(engine, {
+                            {.key = key, .ref = ref}
+  }) == PublishStatus::DONE);
+  alternates.clear();
+  return ref;
+}
+
+/// Counts what a scan comes to, on an event thread, and ends it after some.
+class Scanner : public Continuation
+{
+public:
+  Scanner(HashDbEngine &engine, int max) : Continuation(new_ProxyMutex()), _engine(engine), _max(max)
+  {
+    _scan.reader = this;
+    SET_HANDLER(&Scanner::_start);
+  }
+
+  std::map<uint64_t, int> n_found; ///< By the first word of the ref.
+  std::atomic<bool>       is_done{false};
+
+private:
+  int
+  _start(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+  {
+    SET_HANDLER(&Scanner::_next);
+    return _engine.next(_scan) ? _next(0, nullptr) : EVENT_CONT;
+  }
+
+  int
+  _next(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+  {
+    int n = 0;
+    do {
+      if (_scan.status != FragmentStatus::FOUND) {
+        CHECK(_scan.status == FragmentStatus::ABSENT);
+        CHECK(_scan.pending == nullptr);
+        is_done = true;
+        return EVENT_DONE;
+      }
+      CHECK(_scan.found.object_key == _scan.key);
+      CHECK(_scan.found.data_size == DATA_SIZE);
+      ++n_found[_scan.ref.words[0]];
+      ++n;
+    } while (n < _max && _engine.next(_scan));
+    if (n >= _max) {
+      _engine.cancel(_scan); // Also while the database is asked for more.
+      is_done = true;
+    }
+    return EVENT_DONE;
+  }
+
+  HashDbEngine &_engine;
+  FragmentScan  _scan;
+  int           _max;
+};
+
+std::map<uint64_t, int>
+scan(HashDbEngine &engine, int max = INT_MAX)
+{
+  Scanner scanner{engine, max};
+  {
+    SCOPED_MUTEX_LOCK(lock, scanner.mutex, this_ethread());
+    eventProcessor.schedule_imm(&scanner);
+  }
+  for (int n_polls = 0; !scanner.is_done; ++n_polls) {
+    REQUIRE(n_polls < 10000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  SCOPED_MUTEX_LOCK(lock, scanner.mutex, this_ethread());
+  return scanner.n_found;
 }
 } // end anonymous namespace
 
@@ -398,10 +493,84 @@ TEST_CASE("A database that cannot be written has nothing any more", "[cache][has
   CHECK(get(*engine, key) == 'c');
 }
 
+TEST_CASE("A scan comes to each head in a database once", "[cache][hashdb][scan]")
+{
+  register_cache_stats(&cache_rsb, "proxy.process.cache"); // To store alternates counts them.
+  constexpr int           N_HEADS = 500;
+  TempPath                path;
+  auto                    engine = path.open();
+  std::map<uint64_t, int> expected;
+  CHECK(scan(*engine).empty());
+
+  std::vector<FragmentRef> refs;
+  for (int i = 0; i < N_HEADS; ++i) {
+    refs.push_back(add_head(*engine, i));
+    // Those are not heads.
+    CacheKey const key = make_key(10000 + i);
+    publish(*engine, {
+                       {.key = key, .ref = store(*engine, make_key(i), key, 'b')}
+    });
+  }
+  for (int i = 0; i < N_HEADS; ++i) {
+    if (i % 5 == 0) {
+      engine->remove(make_key(i), refs[i]);
+    } else {
+      expected[(i % 5 == 1 ? add_head(*engine, i) : refs[i]).words[0]] = 1;
+    }
+  }
+  CHECK(scan(*engine) == expected); // Some of these may still be on their way to the database.
+  engine = nullptr;
+  engine = path.open();
+  CHECK(scan(*engine) == expected);
+  CHECK(scan(*engine, 3).size() == 3);
+
+  // What was changed since the database was read is as it is now.
+  engine->remove(make_key(2), refs[2]);
+  expected.erase(refs[2].words[0]);
+  CHECK(scan(*engine) == expected);
+  engine->close();
+  CHECK(scan(*engine).empty());
+}
+
+TEST_CASE("A fragment in a database that is pinned is not lost", "[cache][hashdb]")
+{
+  constexpr uint32_t PIN_TIME = 3600;
+  constexpr int      N_PINNED = 100;
+  constexpr int      N_OTHERS = 3 * DB_SIZE / DATA_SIZE;
+  TempPath           path;
+  auto               engine = path.open();
+  REQUIRE(!engine->has_failed());
+  auto const add = [&engine](uint64_t n, char fill, uint32_t pin_time) {
+    CacheKey const key = make_key(n);
+    REQUIRE(publish(*engine, {
+                               {.key = key, .ref = store(*engine, key, key, fill, pin_time)}
+    }) == PublishStatus::DONE);
+  };
+  for (int i = 0; i < N_PINNED; ++i) {
+    add(i, 'p', PIN_TIME);
+  }
+  add(N_PINNED, 'n', 0);
+  add(N_PINNED + 1, 's', 1); // Ends long before this could be lost.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  for (int i = 0; i < N_OTHERS; ++i) {
+    add(1000 + i, 'o', 0);
+    if (i % 100 == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  int n_kept = 0;
+  for (int i = 0; i < N_PINNED; ++i) {
+    n_kept += get(*engine, make_key(i)) == 'p';
+  }
+  CHECK(n_kept > 0); // On a busy disk it can be too late for some of them.
+  CHECK(get(*engine, make_key(N_PINNED)) == 0);
+  CHECK(get(*engine, make_key(N_PINNED + 1)) == 0);
+}
+
 TEST_CASE("The cache works with fragments in a database", "[cache][hashdb]")
 {
   static TempPath path;
   init_cache(256 * 1024 * 1024);
-  this_ethread()->schedule_imm(new EngineScript([] { return path.open(); }, HAS_SCAN));
+  this_ethread()->schedule_imm(new EngineScript([] { return path.open(); }));
   this_thread()->execute();
 }
