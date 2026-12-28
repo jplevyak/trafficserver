@@ -180,6 +180,19 @@ struct EventProcessorListener : Catch::EventListenerBase {
 };
 CATCH_REGISTER_LISTENER(EventProcessorListener);
 
+StripeSM *
+stripe_of(Cache const *cache, CacheKey const *key, std::string_view hostname)
+{
+  CacheShard const *shard = cache->key_to_shard(key, hostname);
+  for (int i = 0; i < gnstripes; ++i) {
+    if (&gstripes[i]->shard == shard) {
+      return gstripes[i];
+    }
+  }
+  FAIL("the objects are not in a stripe");
+  return nullptr;
+}
+
 void
 init_cache(size_t /* size ATS_UNUSED */, const char * /* name ATS_UNUSED */)
 {

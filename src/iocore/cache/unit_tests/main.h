@@ -58,6 +58,9 @@
 
 #define SLEEP_TIME 20000
 
+/// The stripe that has the objects of @a key. There has to be one.
+StripeSM *stripe_of(Cache const *cache, CacheKey const *key, std::string_view hostname);
+
 void init_cache(size_t size, const char *name = "cache.db");
 void build_hdrs(HTTPInfo &info, const char *url, const char *content_type = "text/html;charset=utf-8");
 

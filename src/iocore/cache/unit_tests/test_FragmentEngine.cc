@@ -112,6 +112,24 @@ public:
     read.status = FragmentStatus::NONE;
   }
 
+  int64_t
+  capacity() const override
+  {
+    return MAX_SIZE;
+  }
+
+  int64_t
+  bytes_used() const override
+  {
+    return 0;
+  }
+
+  bool
+  has_failed() const override
+  {
+    return false;
+  }
+
   FragmentSizes
   sizes() const override
   {
@@ -1122,10 +1140,10 @@ TEST_CASE("A scan goes to each part of a volume once", "[cache][scan]")
   CHECK(record.next_shard(nullptr) == nullptr);
 
   init_disk(disk);
-  record.stripes = static_cast<StripeSM **>(ats_malloc(N_STRIPES * sizeof(StripeSM *)));
+  record.shards = static_cast<CacheShard **>(ats_malloc(N_STRIPES * sizeof(CacheShard *)));
   for (int i = 0; i < N_STRIPES; ++i) {
     stripes.push_back(std::make_unique<StripeSM>(&disk, 12800, 0));
-    record.stripes[record.num_vols++] = stripes.back().get();
+    record.shards[record.num_vols++] = &stripes.back()->shard;
   }
 
   CacheShard *shard = nullptr;

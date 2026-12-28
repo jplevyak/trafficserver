@@ -110,6 +110,9 @@ public:
   bool          try_read(FragmentRead &read) override;
   bool          read(FragmentRead &read) override;
   void          cancel(FragmentRead &read) override;
+  int64_t       capacity() const override;
+  int64_t       bytes_used() const override;
+  bool          has_failed() const override;
   FragmentSizes sizes() const override;
   bool          store(FragmentWrite &write) override;
   PublishStatus publish(CacheKey const &object_key, std::initializer_list<FragmentChange> changes) override;

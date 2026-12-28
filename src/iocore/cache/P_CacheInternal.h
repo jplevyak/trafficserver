@@ -487,7 +487,6 @@ struct Cache : public CacheStore {
 
   /// Where the object of @a key is.
   CacheShard *key_to_shard(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec = nullptr) const;
-  StripeSM   *key_to_stripe(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec = nullptr) const;
 
   Cache() {}
 };

@@ -141,7 +141,7 @@ StripeSM::clear_dir()
 int
 StripeSM::init(bool clear)
 {
-  CryptoContext().hash_immediate(hash_id, hash_text, strlen(hash_text));
+  CryptoContext().hash_immediate(shard.hash_id, hash_text, strlen(hash_text));
 
   // Evacuation
   this->recompute_hit_evacuate_window();

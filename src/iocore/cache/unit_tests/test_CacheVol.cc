@@ -319,7 +319,7 @@ ClearCacheVolList(Queue<CacheVol> *cpl, int len)
       cp->disk_stripes[d_no] = nullptr;
     }
     ats_free(cp->disk_stripes);
-    ats_free(cp->stripes);
+    ats_free(cp->shards);
     delete (cp);
     i++;
   }

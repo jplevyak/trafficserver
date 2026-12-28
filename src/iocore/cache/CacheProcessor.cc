@@ -65,18 +65,17 @@
 #include <unordered_set>
 #include <vector>
 
-static void    CachePeriodicMetricsUpdate();
-static int64_t cache_bytes_used(int index);
-static void    rebuild_host_table(Cache *cache);
-static int     cmprtable(const void *aa, const void *bb);
-static void    persist_bad_disks();
-int            cplist_reconfigure();
-void           cplist_init();
-void           register_cache_stats(CacheStatsBlock *rsb, const std::string &prefix);
-static void    cplist_update();
-static int     create_volume(int volume_number, off_t size_in_blocks, CacheType scheme, CacheVol *cp, int &next_disk);
-static int     fillExclusiveDisks(CacheVol *cp);
-static void    cplist_apply_config_settings(CacheVol *cp, const ConfigVol *config_vol);
+static void CachePeriodicMetricsUpdate();
+static void rebuild_host_table(Cache *cache);
+static int  cmprtable(const void *aa, const void *bb);
+static void persist_bad_disks();
+int         cplist_reconfigure();
+void        cplist_init();
+void        register_cache_stats(CacheStatsBlock *rsb, const std::string &prefix);
+static void cplist_update();
+static int  create_volume(int volume_number, off_t size_in_blocks, CacheType scheme, CacheVol *cp, int &next_disk);
+static int  fillExclusiveDisks(CacheVol *cp);
+static void cplist_apply_config_settings(CacheVol *cp, const ConfigVol *config_vol);
 
 static size_t DEFAULT_RAM_CACHE_MULTIPLIER = 10; // I.e. 10x 1MB per 1GB of disk.
 
@@ -152,7 +151,7 @@ CachePeriodicMetricsUpdate()
 
   for (int i = 0; i < gnstripes; ++i) {
     StripeSM *v    = gstripes[i];
-    int64_t   used = cache_bytes_used(i);
+    int64_t   used = v->shard.fragments->bytes_used();
 
     ts::Metrics::Gauge::increment(v->cache_vol->vol_rsb.bytes_used, used); // This assumes they start at zero
     total_sum += used;
@@ -163,21 +162,6 @@ CachePeriodicMetricsUpdate()
 
   ts::Metrics::Gauge::store(cache_rsb.bytes_used, total_sum);
   ts::Metrics::Gauge::store(cache_rsb.percent_full, total ? (total_sum * 100) / total : 0);
-}
-
-// ToDo: This gets called as part of librecords collection continuation, probably change this later.
-inline int64_t
-cache_bytes_used(int index)
-{
-  if (!DISK_BAD(gstripes[index]->disk)) {
-    if (!gstripes[index]->directory.header->cycle) {
-      return gstripes[index]->directory.header->write_pos - gstripes[index]->start;
-    } else {
-      return gstripes[index]->len - gstripes[index]->dirlen() - EVACUATION_SIZE;
-    }
-  }
-
-  return 0;
 }
 
 int
@@ -617,23 +601,23 @@ build_vol_hash_table(CacheHostRecord *cp)
 {
   int           num_vols = cp->num_vols;
   unsigned int *mapping  = static_cast<unsigned int *>(ats_malloc(sizeof(unsigned int) * num_vols));
-  StripeSM    **p        = static_cast<StripeSM **>(ats_malloc(sizeof(StripeSM *) * num_vols));
+  CacheShard  **p        = static_cast<CacheShard **>(ats_malloc(sizeof(CacheShard *) * num_vols));
 
   memset(mapping, 0, num_vols * sizeof(unsigned int));
-  memset(p, 0, num_vols * sizeof(StripeSM *));
+  memset(p, 0, num_vols * sizeof(CacheShard *));
   uint64_t total    = 0;
   int      bad_vols = 0;
   int      map      = 0;
   uint64_t used     = 0;
   // initialize number of elements per vol
   for (int i = 0; i < num_vols; i++) {
-    if (DISK_BAD(cp->stripes[i]->disk)) {
+    if (cp->shards[i]->fragments->has_failed()) {
       bad_vols++;
       continue;
     }
     mapping[map]  = i;
-    p[map++]      = cp->stripes[i];
-    total        += (cp->stripes[i]->len >> STORE_BLOCK_SHIFT);
+    p[map++]      = cp->shards[i];
+    total        += (cp->shards[i]->fragments->capacity() >> STORE_BLOCK_SHIFT);
   }
 
   num_vols -= bad_vols;
@@ -659,9 +643,9 @@ build_vol_hash_table(CacheHostRecord *cp)
 
   // estimate allocation
   for (int i = 0; i < num_vols; i++) {
-    forvol[i]          = (STRIPE_HASH_TABLE_SIZE * (p[i]->len >> STORE_BLOCK_SHIFT)) / total;
+    forvol[i]          = (STRIPE_HASH_TABLE_SIZE * (p[i]->fragments->capacity() >> STORE_BLOCK_SHIFT)) / total;
     used              += forvol[i];
-    rtable_entries[i]  = p[i]->len / STRIPE_HASH_ALLOC_SIZE;
+    rtable_entries[i]  = p[i]->fragments->capacity() / STRIPE_HASH_ALLOC_SIZE;
     rtable_size       += rtable_entries[i];
     gotvol[i]          = 0;
   }

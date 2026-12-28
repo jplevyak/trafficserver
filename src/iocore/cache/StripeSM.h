@@ -113,8 +113,7 @@ class RamCache;
 class StripeSM : public Continuation, public Stripe
 {
 public:
-  CryptoHash hash_id;
-  int        fd{-1};
+  int fd{-1};
 
   // In CACHE_BLOCK_SIZE units, like the directory offsets it is compared with. Not an int: on
   // a stripe of a few TiB this exceeds INT_MAX.

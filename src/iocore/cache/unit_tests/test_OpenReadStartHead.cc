@@ -946,7 +946,7 @@ OpenReadStartHeadTest::add_cases()
         }
         HttpCacheKey key;
         rand_CacheKey(&key.hash);
-        StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key.hash, key.hostname);
+        StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key.hash, key.hostname);
         insert_stale_entry(stripe, key.hash);
         *baseline = read_gauges(stripe);
         *reader   = new_reader(stripe);
@@ -977,7 +977,7 @@ OpenReadStartHeadTest::add_cases()
     then([=, this] {
       HttpCacheKey key;
       rand_CacheKey(&key.hash);
-      StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key.hash, key.hostname);
+      StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key.hash, key.hostname);
       insert_stale_entry(stripe, key.hash);
       *holder = std::make_unique<StripeLockHolder>(stripe->mutex.get());
       REQUIRE((*holder)->held());
@@ -1017,14 +1017,14 @@ OpenReadStartHeadTest::add_cases()
     // Wait for the writer to close and leave the open directory, so the read is a plain hit rather than a read while writing.
     wait_for(
       [=] {
-        StripeSM     *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
+        StripeSM     *stripe = stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key->hash, key->hostname);
         OpenDir::Lock lock{stripe->shard.open_dir, key->hash};
         return stripe->shard.open_read(key->hash) == nullptr;
       },
       "the writer to leave the open directory");
     then([=, this] {
       EXPECT(!_writer->failed);
-      StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
+      StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key->hash, key->hostname);
       *baseline        = read_gauges(stripe);
       *reader          = new_reader(stripe, -1);
       cacheProcessor.open_read(*reader, key.get(), new_policy(_request.request_get()));
@@ -1054,7 +1054,7 @@ OpenReadStartHeadTest::add_cases()
         }
         CacheKey key;
         rand_CacheKey(&key);
-        StripeSM *stripe = caches[CACHE_FRAG_TYPE_NONE]->key_to_stripe(&key, std::string_view{});
+        StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_NONE], &key, std::string_view{});
         insert_stale_entry(stripe, key);
         *baseline = read_gauges(stripe);
         *reader   = new_reader(stripe);
@@ -1082,7 +1082,7 @@ OpenReadStartHeadTest::add_cases()
     then([=, this] {
       CacheKey key;
       rand_CacheKey(&key);
-      StripeSM *stripe = caches[CACHE_FRAG_TYPE_NONE]->key_to_stripe(&key, std::string_view{});
+      StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_NONE], &key, std::string_view{});
       insert_stale_entry(stripe, key);
       *holder = std::make_unique<StripeLockHolder>(stripe->mutex.get());
       REQUIRE((*holder)->held());
@@ -1115,7 +1115,7 @@ OpenReadStartHeadTest::add_cases()
     begin("6f gauges, hit then close, not HTTP");
     then([=, this] {
       *key             = generate_key(_request);
-      StripeSM *stripe = caches[CACHE_FRAG_TYPE_NONE]->key_to_stripe(&key->hash, std::string_view{});
+      StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_NONE], &key->hash, std::string_view{});
       *baseline        = read_gauges(stripe);
       *reader          = new_reader(stripe, -1);
       cacheProcessor.open_read(*reader, &key->hash, CACHE_FRAG_TYPE_NONE);
@@ -1139,7 +1139,7 @@ OpenReadStartHeadTest::add_cases()
       HttpCacheKey key;
       rand_CacheKey(&key.hash);
       CacheFragType const type   = http ? CACHE_FRAG_TYPE_HTTP : CACHE_FRAG_TYPE_NONE;
-      StripeSM           *stripe = caches[type]->key_to_stripe(&key.hash, std::string_view{});
+      StripeSM           *stripe = stripe_of(caches[type], &key.hash, std::string_view{});
       *holder                    = std::make_unique<StripeLockHolder>(stripe->mutex.get());
       REQUIRE((*holder)->held());
       *reader                 = new_reader(stripe);
@@ -1239,13 +1239,13 @@ OpenReadStartHeadTest::add_cases()
       HttpCacheKey const filler_key = generate_key(filler);
       filler.destroy();
       // The filler only flushes the buffer the object is in if both map to the same stripe.
-      EXPECT(caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&filler_key.hash, filler_key.hostname) ==
-             caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname));
+      EXPECT(stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &filler_key.hash, filler_key.hostname) ==
+             stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key->hash, key->hostname));
     });
     // The buffer's write to disk is done once the stripe's write position has moved past the object's entry.
     wait_for(
       [=] {
-        StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
+        StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key->hash, key->hostname);
         SCOPED_MUTEX_LOCK(lock, stripe->mutex, this_ethread());
         Dir        dir;
         Dir const *last_collision = nullptr;
@@ -1266,7 +1266,7 @@ OpenReadStartHeadTest::add_cases()
             return true;
           }
         }
-        StripeSM *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
+        StripeSM *stripe = stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key->hash, key->hostname);
         *hits            = ts::Metrics::Counter::load(cache_rsb.ram_cache_hits);
         *reader          = new_reader(stripe, -1);
         cacheProcessor.open_read(*reader, key.get(), new_policy(_request.request_get()));
@@ -1348,7 +1348,7 @@ OpenReadStartHeadTest::add_cases()
       rand_CacheKey(&key.hash);
       auto const       op     = c.operation == Operation::LOOKUP ? CacheOpType::Lookup : CacheOpType::Read;
       auto const       type   = c.operation == Operation::READ ? CACHE_FRAG_TYPE_NONE : CACHE_FRAG_TYPE_HTTP;
-      StripeSM        *stripe = caches[type]->key_to_stripe(&key.hash, key.hostname);
+      StripeSM        *stripe = stripe_of(caches[type], &key.hash, key.hostname);
       auto            &status = cache_rsb.status[static_cast<int>(op)];
       StripeLockHolder holder(stripe->mutex.get());
       REQUIRE(holder.held());
@@ -1539,7 +1539,7 @@ OpenReadStartHeadTest::add_cases()
       bool const is_lru   = c.ram == Ram::LRU || c.ram == Ram::LRU_COPY;
       do {
         rand_CacheKey(&key->hash);
-      } while (caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname) != _stripe);
+      } while (stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key->hash, key->hostname) != _stripe);
 
       // It is only replaced for this case, and kept, as the entries are not all freed.
       static std::vector<RamCache *> &all = *new std::vector<RamCache *>;

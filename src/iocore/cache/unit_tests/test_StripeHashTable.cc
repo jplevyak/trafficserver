@@ -44,7 +44,7 @@ constexpr int      NUM_STRIPES  = 26;
 constexpr int      SAMPLE_IDX   = 16;
 constexpr uint64_t DIR_SKIP     = 8192;
 constexpr uint64_t STRIPE_BYTES = 1024ULL * 1024 * 1024 * 911;
-// The hash table reads only len and hash_id; a huge average object size keeps each directory tiny instead of ~1 GiB.
+// The hash table reads only the length and hash_id; a huge average object size keeps each directory tiny instead of ~1 GiB.
 constexpr int AVG_OBJ_SIZE = 1 << 30;
 
 void
@@ -53,7 +53,7 @@ set_hash_id(StripeSM &stripe, int idx)
   char buf[64];
 
   snprintf(buf, sizeof(buf), "/dev/sd%c %" PRIu64 ":%" PRIu64, 'a' + idx, DIR_SKIP, static_cast<uint64_t>(stripe.len));
-  CryptoContext().hash_immediate(stripe.hash_id, buf, strlen(buf));
+  CryptoContext().hash_immediate(stripe.shard.hash_id, buf, strlen(buf));
 }
 
 } // namespace
@@ -67,21 +67,21 @@ TEST_CASE("Resizing one stripe moves hash table slots only to or from that strip
   init_disk(disk);
 
   std::array<std::unique_ptr<StripeSM>, NUM_STRIPES> stripes;
-  StripeSM                                          *stripe_ptrs[NUM_STRIPES];
+  CacheShard                                        *shard_ptrs[NUM_STRIPES];
 
   for (int i = 0; i < NUM_STRIPES; ++i) {
-    stripes[i]     = std::make_unique<StripeSM>(&disk, static_cast<off_t>(STRIPE_BYTES / STORE_BLOCK_SIZE), 0, AVG_OBJ_SIZE);
-    stripe_ptrs[i] = stripes[i].get();
+    stripes[i]    = std::make_unique<StripeSM>(&disk, static_cast<off_t>(STRIPE_BYTES / STORE_BLOCK_SIZE), 0, AVG_OBJ_SIZE);
+    shard_ptrs[i] = &stripes[i]->shard;
     set_hash_id(*stripes[i], i);
   }
 
   CacheHostRecord before;
 
-  before.stripes  = stripe_ptrs;
+  before.shards   = shard_ptrs;
   before.num_vols = NUM_STRIPES;
   build_vol_hash_table(&before);
-  // stripe_ptrs is a stack array; ~CacheHostRecord would ats_free() it, even when a REQUIRE below unwinds.
-  before.stripes = nullptr;
+  // shard_ptrs is a stack array; ~CacheHostRecord would ats_free() it, even when a REQUIRE below unwinds.
+  before.shards = nullptr;
 
   StripeSM &sample = *stripes[SAMPLE_IDX];
 
@@ -90,10 +90,10 @@ TEST_CASE("Resizing one stripe moves hash table slots only to or from that strip
 
   CacheHostRecord after;
 
-  after.stripes  = stripe_ptrs;
+  after.shards   = shard_ptrs;
   after.num_vols = NUM_STRIPES;
   build_vol_hash_table(&after);
-  after.stripes = nullptr;
+  after.shards = nullptr;
 
   REQUIRE(before.vol_hash_table != nullptr);
   REQUIRE(after.vol_hash_table != nullptr);

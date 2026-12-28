@@ -134,7 +134,7 @@ public:
   StripeSM *
   stripe() const
   {
-    return caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key.hash, key.hostname);
+    return stripe_of(caches[CACHE_FRAG_TYPE_HTTP], &key.hash, key.hostname);
   }
 
   /// Whether the writer waits for data.

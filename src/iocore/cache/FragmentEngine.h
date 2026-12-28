@@ -313,6 +313,15 @@ public:
    */
   virtual void cancel(FragmentRead &read) = 0;
 
+  /// How many bytes it has room for, which decides its share of the objects. This does not change.
+  virtual int64_t capacity() const = 0;
+
+  /// How many bytes of that are used, as far as that takes no time to tell.
+  virtual int64_t bytes_used() const = 0;
+
+  /// Whether what it stores to is broken, so that objects have to go elsewhere.
+  virtual bool has_failed() const = 0;
+
   /// Any fragment that is stored has to keep to these. They can change at any time.
   virtual FragmentSizes sizes() const = 0;
 

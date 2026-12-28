@@ -288,21 +288,21 @@ Cache::open(bool clear, bool /* fix ATS_UNUSED */)
   CacheVol *cp = cp_list.head;
   for (; cp; cp = cp->link.next) {
     if (cp->scheme == scheme) {
-      cp->stripes = static_cast<StripeSM **>(ats_malloc(cp->num_vols * sizeof(StripeSM *)));
-      int vol_no  = 0;
+      cp->shards = static_cast<CacheShard **>(ats_malloc(cp->num_vols * sizeof(CacheShard *)));
+      int vol_no = 0;
       for (i = 0; i < gndisks; i++) {
         if (cp->disk_stripes[i] && !DISK_BAD(cp->disk_stripes[i]->disk)) {
           DiskStripeBlockQueue *q = cp->disk_stripes[i]->dpb_queue.head;
           for (; q; q = q->link.next) {
-            blocks                     = q->b->len;
-            CacheDisk *d               = cp->disk_stripes[i]->disk;
-            cp->stripes[vol_no]        = new StripeSM(d, blocks, q->b->offset, cp->avg_obj_size, cp->fragment_size);
-            cp->stripes[vol_no]->cache = this;
-            cp->stripes[vol_no]->set_cache_vol(cp);
+            blocks            = q->b->len;
+            CacheDisk *d      = cp->disk_stripes[i]->disk;
+            auto      *stripe = new StripeSM(d, blocks, q->b->offset, cp->avg_obj_size, cp->fragment_size);
+            stripe->cache     = this;
+            stripe->set_cache_vol(cp);
+            cp->shards[vol_no++] = &stripe->shard;
 
             bool vol_clear = clear || d->cleared || q->new_block;
-            cp->stripes[vol_no]->init(vol_clear);
-            vol_no++;
+            stripe->init(vol_clear);
             cache_size += blocks;
           }
         }
@@ -710,32 +710,26 @@ Lfailure:
 // CacheVConnection
 CacheVConnection::CacheVConnection() : VConnection(nullptr) {}
 
+// if generic_host_rec.shards == nullptr, what do we do???
 CacheShard *
 Cache::key_to_shard(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec) const
-{
-  return &this->key_to_stripe(key, hostname, volume_host_rec)->shard;
-}
-
-// if generic_host_rec.stripes == nullptr, what do we do???
-StripeSM *
-Cache::key_to_stripe(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec) const
 {
   ReplaceablePtr<CacheHostTable>::ScopedReader hosttable(&this->hosttable);
 
   uint32_t               h               = (key->slice32(2) >> DIR_TAG_WIDTH) % STRIPE_HASH_TABLE_SIZE;
   const CacheHostRecord *host_rec        = hosttable->getGenHostRec();
   unsigned short        *hash_table      = host_rec->vol_hash_table;
-  StripeSM              *selected_stripe = nullptr;
+  CacheShard            *selected_shard  = nullptr;
   bool                   remap_selection = false;
 
   // Priority 1: @volume directive (highest priority)
   if (volume_host_rec && volume_host_rec->vol_hash_table) {
-    selected_stripe = volume_host_rec->stripes[volume_host_rec->vol_hash_table[h]];
+    selected_shard  = volume_host_rec->shards[volume_host_rec->vol_hash_table[h]];
     remap_selection = true;
-    Dbg(dbg_ctl_cache_hosting, "@volume directive: using volume hash table for stripe selection");
+    Dbg(dbg_ctl_cache_hosting, "@volume directive: using volume hash table for shard selection");
   }
   // Priority 2: Normal hostname-based volume selection (from hosting.config)
-  if (!selected_stripe && hosttable->getNumEntries() > 0 && !hostname.empty()) {
+  if (!selected_shard && hosttable->getNumEntries() > 0 && !hostname.empty()) {
     CacheHostResult res;
 
     hosttable->Match(hostname, &res);
@@ -744,34 +738,34 @@ Cache::key_to_stripe(const CacheKey *key, std::string_view hostname, const Cache
 
       if (host_hash_table) {
         Dbg(dbg_ctl_cache_hosting, "Volume: %p for host: %.*s", res.record, static_cast<int>(hostname.length()), hostname.data());
-        selected_stripe = res.record->stripes[host_hash_table[h]];
+        selected_shard = res.record->shards[host_hash_table[h]];
       }
     }
   }
 
   // Priority 3: Global default volumes from proxy.config.cache.default_volumes
-  if (!selected_stripe && default_volumes_host_rec && default_volumes_host_rec->vol_hash_table) {
-    selected_stripe = default_volumes_host_rec->stripes[default_volumes_host_rec->vol_hash_table[h]];
-    Dbg(dbg_ctl_cache_hosting, "Using default_volumes for stripe selection");
+  if (!selected_shard && default_volumes_host_rec && default_volumes_host_rec->vol_hash_table) {
+    selected_shard = default_volumes_host_rec->shards[default_volumes_host_rec->vol_hash_table[h]];
+    Dbg(dbg_ctl_cache_hosting, "Using default_volumes for shard selection");
   }
 
   // Priority 4: Generic/default volume selection (fallback)
-  if (!selected_stripe) {
+  if (!selected_shard) {
     if (hash_table) {
-      selected_stripe = host_rec->stripes[hash_table[h]];
+      selected_shard = host_rec->shards[hash_table[h]];
     } else {
-      selected_stripe = host_rec->stripes[0];
+      selected_shard = host_rec->shards[0];
     }
   }
 
-  if (dbg_ctl_cache_hosting.on() && selected_stripe && selected_stripe->cache_vol) {
+  if (dbg_ctl_cache_hosting.on() && selected_shard && selected_shard->cache_vol) {
     Dbg(dbg_ctl_cache_hosting, "Cache volume selected: %d (%s) for key=%08x%08x hostname='%.*s' %s",
-        selected_stripe->cache_vol->vol_number,
-        selected_stripe->cache_vol->ramcache_enabled ? "ramcache_enabled" : "ramcache_disabled", key->slice32(0), key->slice32(1),
+        selected_shard->cache_vol->vol_number,
+        selected_shard->cache_vol->ramcache_enabled ? "ramcache_enabled" : "ramcache_disabled", key->slice32(0), key->slice32(1),
         static_cast<int>(hostname.length()), hostname.data(), remap_selection ? "(remap)" : "(calculated)");
   }
 
-  return selected_stripe;
+  return selected_shard;
 }
 int
 FragmentSizeUpdateCb(const char * /* name ATS_UNUSED */, RecDataT /* data_type ATS_UNUSED */, RecData data,

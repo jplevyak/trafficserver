@@ -1007,6 +1007,31 @@ StripeEngine::sizes() const
   return {.target = static_cast<uint32_t>(size), .max = static_cast<uint32_t>(MAX_FRAG_SIZE)};
 }
 
+int64_t
+StripeEngine::capacity() const
+{
+  return _stripe->len;
+}
+
+int64_t
+StripeEngine::bytes_used() const
+{
+  if (this->has_failed()) {
+    return 0;
+  }
+  auto const *header = _stripe->directory.header;
+  if (!header->cycle) {
+    return header->write_pos - _stripe->start;
+  }
+  return _stripe->len - _stripe->dirlen() - EVACUATION_SIZE;
+}
+
+bool
+StripeEngine::has_failed() const
+{
+  return DISK_BAD(_stripe->disk);
+}
+
 bool
 StripeEngine::is_behind() const
 {

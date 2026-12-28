@@ -36,7 +36,6 @@
 
 #define CACHE_MEM_FREE_TIMEOUT HRTIME_SECONDS(1)
 
-class StripeSM;
 struct CacheShard;
 struct CacheVol;
 
@@ -55,13 +54,13 @@ struct CacheHostRecord {
 
   ~CacheHostRecord()
   {
-    ats_free(stripes);
+    ats_free(shards);
     ats_free(vol_hash_table);
     ats_free(cp);
   }
 
   CacheType       type           = CacheType::NONE;
-  StripeSM      **stripes        = nullptr;
+  CacheShard    **shards         = nullptr;
   int             num_vols       = 0;
   unsigned short *vol_hash_table = nullptr;
   CacheVol      **cp             = nullptr;
@@ -239,7 +238,7 @@ public:
   void Match(std::string_view rdata, CacheHostResult *result) const;
   void Print() const;
 
-  // Getters for Cache::key_to_stripe access
+  // Getters for Cache::key_to_shard access
   const CacheHostRecord *
   getGenHostRec() const
   {

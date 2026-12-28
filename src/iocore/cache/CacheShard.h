@@ -61,6 +61,7 @@ struct CacheShard {
 
   OpenDir         open_dir;            ///< The objects that are being written.
   FragmentEngine *fragments = nullptr; ///< Where they are stored.
+  CryptoHash      hash_id;             ///< Decides which objects it has. It has to be the same after a restart.
   CacheVol       *cache_vol = nullptr; ///< What this is part of, for its statistics.
   char const     *disk_path;
   int             fd; ///< Only tells the disks apart, for the probes.
