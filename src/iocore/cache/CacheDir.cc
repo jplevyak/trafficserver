@@ -35,6 +35,7 @@
 #include "iocore/eventsystem/Tasks.h"
 
 #include <thread>
+#include <algorithm>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1048,6 +1049,8 @@ Directory::entries_used()
 void
 sync_cache_dir_on_shutdown()
 {
+  extern Queue<CacheVol> cp_list;
+
   Dbg(dbg_ctl_cache_dir_sync, "shutdown sync started");
 
   std::unordered_map<CacheDisk *, std::vector<int>> drive_stripe_map;
@@ -1058,7 +1061,12 @@ sync_cache_dir_on_shutdown()
 
   std::vector<std::thread> threads;
 
-  threads.reserve(drive_stripe_map.size());
+  for (CacheVol *cp = cp_list.head; cp; cp = cp->link.next) {
+    if (cp->engine != EngineType::STRIPE && cp->shards) {
+      threads.emplace_back(
+        [cp] { std::for_each(cp->shards, cp->shards + cp->num_vols, [](CacheShard *s) { s->fragments->close(); }); });
+    }
+  }
   for (auto &[disk, indices] : drive_stripe_map) {
     Dbg(dbg_ctl_cache_dir_sync, "Disk %s: syncing %zu stripe(s)", disk->path, indices.size());
     auto stripe_indices = indices;

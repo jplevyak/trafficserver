@@ -94,6 +94,11 @@ MemoryEngine::has_failed() const
   return false;
 }
 
+void
+MemoryEngine::close()
+{
+}
+
 FragmentSizes
 MemoryEngine::sizes() const
 {

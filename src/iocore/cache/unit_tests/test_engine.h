@@ -34,8 +34,13 @@
 class EngineScript : public ScriptBase
 {
 public:
-  /// @param[in] make_engine Makes one engine, for all of the cache.
-  explicit EngineScript(std::function<std::unique_ptr<FragmentEngine>()> make_engine) : _make_engine(std::move(make_engine)) {}
+  /** @param[in] make_engine Makes one engine, for all of the cache.
+      @param[in] can_scan Whether the engine finds what it has without a key.
+   */
+  explicit EngineScript(std::function<std::unique_ptr<FragmentEngine>()> make_engine, bool can_scan = true)
+    : _make_engine(std::move(make_engine)), _can_scan(can_scan)
+  {
+  }
 
   int
   cache_init_success_callback(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */) override
@@ -55,7 +60,7 @@ public:
     for (Object *object : {&_html, &_image, &_small, &_large}) {
       _read(*object, VC_EVENT_READ_COMPLETE);
     }
-    _scan(4);
+    _scan(_can_scan ? 4 : 0);
     // To write an object again replaces it.
     _then([this] { return _large.write(CacheAlternateWrite::add()), true; });
     _then([this] { return _large.is_done(); });
@@ -180,6 +185,7 @@ private:
   }
 
   std::function<std::unique_ptr<FragmentEngine>()> _make_engine;
+  bool                                             _can_scan;
   std::unique_ptr<FragmentEngine>                  _engine;
   std::unique_ptr<Reader>                          _reader;
   std::unique_ptr<Remover>                         _remover;

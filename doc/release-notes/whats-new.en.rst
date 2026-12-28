@@ -213,6 +213,8 @@ Features
   This was an error in ATS 10.0.x
 * Add an ``engine`` option in storage.yaml. With ``memory`` a volume keeps its
   objects in memory only, and needs no disk.
+  With ``hashdb``, which is experimental and has to be built in, it keeps them
+  in a database in one file or device.
 * Add a ``fragment_size`` option in storage.yaml to control the fragment size
   of the volume.
 * Add an optional ``avg_obj_size`` to ``storage.yaml`` to control the directory

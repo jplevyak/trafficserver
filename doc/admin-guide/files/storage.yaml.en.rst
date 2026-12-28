@@ -114,19 +114,27 @@ For :code:`volumes` the keys are
 |                  |             | together with ``avg_obj_size`` as well, since a larger fragment size could reduce the number of         |
 |                  |             | directory entries needed for a large object. Note that this setting has a maximmum value of 4MB.        |
 +------------------+-------------+---------------------------------------------------------------------------------------------------------+
-| engine           | enumeration | What stores the objects of this volume. The default is ``stripe``, which uses the spans. With           |
-|                  | string      | ``memory`` they are kept in memory only, so they are lost in a restart. Once the volume is full the     |
-|                  |             | objects that were not used for longest are lost. It needs an absolute ``size`` of at least 128M, which  |
-|                  |             | is no part of the spans, and cannot have ``spans``. The ``ram_cache`` keys and ``avg_obj_size`` do not  |
-|                  |             | apply.                                                                                                  |
+| engine           | enumeration | What stores the objects of this volume.                                                                 |
+|                  | string      |                                                                                                         |
+|                  |             | *  ``stripe`` is the default, and uses the spans.                                                       |
+|                  |             | *  ``memory`` keeps them in memory only, so they are lost in a restart. Once the volume is full the     |
+|                  |             |    objects that were not used for longest are lost.                                                     |
+|                  |             | *  ``hashdb`` keeps them in a database in one file or device. This is experimental, and is only there   |
+|                  |             |    if |TS| was built with ``ENABLE_HASHDB``. Pinning and cache scans do not work with it.               |
+|                  |             |                                                                                                         |
+|                  |             | All but ``stripe`` need an absolute ``size`` of at least 128M, which is no part of the spans, and       |
+|                  |             | cannot have ``spans``. The ``ram_cache`` keys do not apply to them.                                     |
++------------------+-------------+---------------------------------------------------------------------------------------------------------+
+| path             | string      | The file or device for the engine ``hashdb``, which needs it. A file is made if it is not there. The    |
+|                  |             | size of one that is there does not change. **What is on a device is overwritten.**                      |
 +------------------+-------------+---------------------------------------------------------------------------------------------------------+
 | spans            | list        | Spans that provide storage for this volume. Defaults to                                                 |
 |                  |             | all spans.                                                                                              |
 +------------------+-------------+---------------------------------------------------------------------------------------------------------+
 
 Without a :file:`hosting.config`, objects go to all of the volumes in proportion to their sizes, whatever their engines are. To
-choose what is kept in memory, name the volume there or with ``@volume=`` in :file:`remap.config`. A cache with only ``memory``
-volumes needs no spans.
+choose what is kept in memory, name the volume there or with ``@volume=`` in :file:`remap.config`. A cache without
+``stripe`` volumes needs no spans.
 
 For :code:`volumes:spans` the keys are
 

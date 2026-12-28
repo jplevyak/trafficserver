@@ -772,14 +772,19 @@ constexpr char const *REFUSED = nullptr;
 TEST_CASE("StorageParser reads the engine of a volume", "[storage][parser][engine]")
 {
   auto const test = GENERATE(values<EngineCase>({
-    {"none",               "size: 50%",                                        "stripe"},
-    {"stripes",            "engine: stripe, size: 50%",                        "stripe"},
-    {"memory",             "engine: memory, size: 256M",                       "memory"},
-    {"unknown",            "engine: tape, size: 256M",                         REFUSED },
-    {"memory, no size",    "engine: memory",                                   REFUSED },
-    {"memory, percentage", "engine: memory, size: 50%",                        REFUSED },
-    {"memory, too small",  "engine: memory, size: 64M",                        REFUSED },
-    {"memory, on a span",  "engine: memory, size: 256M, spans: [{use: disk}]", REFUSED },
+    {"none",                 "size: 50%",                                        "stripe"},
+    {"stripes",              "engine: stripe, size: 50%",                        "stripe"},
+    {"memory",               "engine: memory, size: 256M",                       "memory"},
+    {"unknown",              "engine: tape, size: 256M",                         REFUSED },
+    {"memory, no size",      "engine: memory",                                   REFUSED },
+    {"memory, percentage",   "engine: memory, size: 50%",                        REFUSED },
+    {"memory, too small",    "engine: memory, size: 64M",                        REFUSED },
+    {"memory, on a span",    "engine: memory, size: 256M, spans: [{use: disk}]", REFUSED },
+    {"memory, with a path",  "engine: memory, size: 256M, path: /db",            REFUSED },
+    {"hashdb",               "engine: hashdb, size: 256M, path: /db",            "hashdb"},
+    {"hashdb, no path",      "engine: hashdb, size: 256M",                       REFUSED },
+    {"hashdb, no size",      "engine: hashdb, path: /db",                        REFUSED },
+    {"stripes, with a path", "size: 50%, path: /db",                             REFUSED },
   }));
   CAPTURE(test.description);
 
@@ -793,7 +798,20 @@ TEST_CASE("StorageParser reads the engine of a volume", "[storage][parser][engin
     REQUIRE(again.ok());
     REQUIRE(again.value.volumes.size() == 1);
     CHECK(again.value.volumes[0].engine == test.engine);
+    CHECK(again.value.volumes[0].path == result.value.volumes[0].path);
   }
+}
+
+TEST_CASE("StorageParser refuses volumes that share a path", "[storage][parser][engine]")
+{
+  auto const parse = [](std::string const &second_path) {
+    return StorageParser{}.parse_content("cache:\n  volumes:\n"
+                                         "    - {id: 1, engine: hashdb, size: 256M, path: /db}\n"
+                                         "    - {id: 2, engine: hashdb, size: 256M, path: " +
+                                         second_path + "}\n");
+  };
+  CHECK(parse("/other").ok());
+  CHECK(!parse("/db").ok());
 }
 
 TEST_CASE("StorageMarshaller produces valid YAML", "[storage][marshaller][yaml]")

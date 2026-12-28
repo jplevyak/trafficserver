@@ -113,6 +113,7 @@ public:
   int64_t       capacity() const override;
   int64_t       bytes_used() const override;
   bool          has_failed() const override;
+  void          close() override;
   FragmentSizes sizes() const override;
   bool          store(FragmentWrite &write) override;
   PublishStatus publish(CacheKey const &object_key, std::initializer_list<FragmentChange> changes) override;

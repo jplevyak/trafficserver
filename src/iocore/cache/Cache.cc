@@ -27,6 +27,9 @@
 #include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
 #include "MemoryEngine.h"
+#if TS_USE_HASHDB
+#include "HashDbEngine.h"
+#endif
 #include "Stripe.h"
 #include "StripeSM.h"
 #include "iocore/cache/Cache.h"
@@ -275,17 +278,36 @@ Cache::open_done()
   return 0;
 }
 
+/// Make what stores part of a volume that is not on the disks.
+static FragmentEngine *
+new_engine(CacheVol const &cp)
+{
+  int64_t const size = static_cast<int64_t>(cp.size) * STORE_BLOCK_SIZE / cp.num_vols;
+#if TS_USE_HASHDB
+  if (cp.engine == EngineType::HASHDB) {
+    return new HashDbEngine({
+      .path         = cp.path,
+      .size         = size,
+      .average_size = cp.avg_obj_size > 0 ? cp.avg_obj_size : cache_config_min_average_object_size,
+      .target_size  = static_cast<uint32_t>(std::max(cp.fragment_size, 0)),
+    });
+  }
+#endif
+  ink_release_assert(cp.engine == EngineType::MEMORY);
+  auto *engine        = new MemoryEngine(size);
+  engine->target_size = std::max(cp.fragment_size, 0);
+  return engine;
+}
+
 /// Make a part of a volume that is not on the disks. It is kept until the process ends, as the stripes are.
 static CacheShard *
 new_shard(CacheVol *cp, int index)
 {
-  auto *engine        = new MemoryEngine(static_cast<int64_t>(cp->size) * STORE_BLOCK_SIZE / cp->num_vols);
-  engine->target_size = std::max(cp->fragment_size, 0);
-  auto *shard         = new CacheShard("memory", -1);
-  shard->fragments    = engine;
-  shard->cache_vol    = cp;
+  auto *shard      = new CacheShard(cp->path.empty() ? "memory" : cp->path.c_str(), -1);
+  shard->fragments = new_engine(*cp);
+  shard->cache_vol = cp;
 
-  std::string const name = "memory " + std::to_string(cp->vol_number) + ":" + std::to_string(index);
+  std::string const name = std::string(shard->disk_path) + " " + std::to_string(cp->vol_number) + ":" + std::to_string(index);
   CryptoContext().hash_immediate(shard->hash_id, name.data(), static_cast<int>(name.size()));
   return shard;
 }
@@ -339,8 +361,10 @@ Cache::open(bool clear, bool /* fix ATS_UNUSED */)
   for (auto const &[stripe, vol_clear] : to_init) {
     stripe->init(vol_clear);
   }
-  for (i = 0; i < n_without_disks; ++i) {
-    this->vol_initialized(true);
+  for (CacheVol const *cp = cp_list.head; cp; cp = cp->link.next) {
+    for (i = 0; cp->engine != EngineType::STRIPE && cp->scheme == scheme && i < cp->num_vols; ++i) {
+      this->vol_initialized(!cp->shards[i]->fragments->has_failed());
+    }
   }
   if (total_nvol == 0) {
     return open_done();

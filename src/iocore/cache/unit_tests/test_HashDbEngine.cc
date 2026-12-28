@@ -1,0 +1,304 @@
+/** @file
+
+  Tests for the engine that stores fragments in a hashdb database.
+
+  @par License
+
+  Licensed to the Apache Software Foundation (ASF) under one
+  or more contributor license agreements.  See the NOTICE file
+  distributed with this work for additional information
+  regarding copyright ownership.  The ASF licenses this file
+  to you under the Apache License, Version 2.0 (the
+  "License"); you may not use this file except in compliance
+  with the License.  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+ */
+
+#define LARGE_FILE
+
+#include "main.h"
+#include "test_engine.h"
+#include "../HashDbEngine.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <unistd.h>
+
+// Required by main.h
+int  cache_vols           = 1;
+bool reuse_existing_cache = false;
+
+namespace
+{
+constexpr int64_t  DB_SIZE   = 128 * 1024 * 1024;
+constexpr uint32_t DATA_SIZE = 10 * 1000;
+constexpr bool     HAS_SCAN  = false;
+
+/// A path for a database, which is deleted at the end.
+class TempPath
+{
+public:
+  TempPath() : _path(std::filesystem::temp_directory_path() / ("test_HashDbEngine." + std::to_string(getpid()))) { _remove(); }
+  ~TempPath() { _remove(); }
+
+  std::unique_ptr<HashDbEngine>
+  open() const
+  {
+    return std::make_unique<HashDbEngine>(HashDbEngine::Options{.path = _path.string(), .size = DB_SIZE, .average_size = 8000});
+  }
+
+private:
+  void
+  _remove()
+  {
+    std::error_code error;
+    std::filesystem::remove(_path, error);
+  }
+
+  std::filesystem::path _path;
+};
+
+CacheKey
+make_key(uint64_t n)
+{
+  CacheKey key;
+  CryptoContext().hash_immediate(key, &n, sizeof(n));
+  return key;
+}
+
+FragmentRef
+store(HashDbEngine &engine, CacheKey const &object_key, CacheKey const &key, char fill)
+{
+  FragmentWrite write;
+  write.object_key = object_key;
+  write.key        = key;
+  write.kind       = FragmentKind::BODY;
+  write.data       = make_ptr(new_IOBufferBlock());
+  write.data->alloc(BUFFER_SIZE_INDEX_FOR_XMALLOC_SIZE(DATA_SIZE));
+  std::memset(write.data->start(), fill, DATA_SIZE);
+  write.data->fill(DATA_SIZE);
+  write.data_size = write.object_size = DATA_SIZE;
+  REQUIRE(engine.store(write));
+  REQUIRE(write.status == StoreStatus::STORED);
+  return write.ref;
+}
+
+/// Ask until the engine is not busy.
+PublishStatus
+publish(HashDbEngine &engine, std::initializer_list<FragmentChange> changes)
+{
+  PublishStatus status;
+  int           n_tries = 0;
+  while ((status = engine.publish(changes.begin()->key, changes)) == PublishStatus::BUSY) {
+    REQUIRE(++n_tries < 5000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return status;
+}
+
+/// Reads one fragment on an event thread, which the engine calls when it has to wait for the database.
+class Getter : public Continuation
+{
+public:
+  Getter(HashDbEngine &engine, CacheKey const &key) : Continuation(new_ProxyMutex()), _engine(engine)
+  {
+    _read.key    = key;
+    _read.kind   = FragmentKind::BODY;
+    _read.reader = this;
+    SET_HANDLER(&Getter::_start);
+  }
+
+  int
+  _start(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+  {
+    SET_HANDLER(&Getter::_end);
+    return _engine.read(_read) ? _end(0, nullptr) : EVENT_CONT;
+  }
+
+  int
+  _end(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+  {
+    is_done = true;
+    return EVENT_DONE;
+  }
+
+  FragmentRead const &
+  answer() const
+  {
+    return _read;
+  }
+
+  std::atomic<bool> is_done{false};
+
+private:
+  HashDbEngine &_engine;
+  FragmentRead  _read;
+};
+
+/// @return What is found by a key, which is 0 for nothing.
+char
+get(HashDbEngine &engine, CacheKey const &key, FragmentRef *ref = nullptr)
+{
+  Getter getter{engine, key};
+  {
+    SCOPED_MUTEX_LOCK(lock, getter.mutex, this_ethread());
+    eventProcessor.schedule_imm(&getter);
+  }
+  for (int n_polls = 0; !getter.is_done; ++n_polls) {
+    REQUIRE(n_polls < 10000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  SCOPED_MUTEX_LOCK(lock, getter.mutex, this_ethread()); // So that the event thread is done with it.
+  FragmentRead const &read = getter.answer();
+  if (ref) {
+    *ref = read.ref;
+  }
+  if (read.status == FragmentStatus::ABSENT) {
+    return 0;
+  }
+  REQUIRE(read.status == FragmentStatus::FOUND);
+  REQUIRE(read.found.data_size == DATA_SIZE);
+  CHECK(read.found.data()[0] == read.found.data()[DATA_SIZE - 1]);
+  return read.found.data()[0];
+}
+} // end anonymous namespace
+
+TEST_CASE("What is stored in a database is there after a restart", "[cache][hashdb]")
+{
+  TempPath       path;
+  CacheKey const key = make_key(1), removed = make_key(2), unpublished = make_key(3);
+  auto           engine = path.open();
+  REQUIRE(!engine->has_failed());
+  CHECK(get(*engine, key) == 0);
+  FragmentRef const ref = store(*engine, key, key, 'a');
+  CHECK(get(*engine, key) == 0);
+  REQUIRE(publish(*engine, {
+                             {.key = key, .ref = ref}
+  }) == PublishStatus::DONE);
+  CHECK(get(*engine, key) == 'a');
+
+  FragmentRef const gone = store(*engine, removed, removed, 'b');
+  REQUIRE(publish(*engine, {
+                             {.key = removed, .ref = gone}
+  }) == PublishStatus::DONE);
+  engine->remove(removed, gone);
+  CHECK(get(*engine, removed) == 0);
+  store(*engine, unpublished, unpublished, 'c');
+
+  engine = nullptr;
+  engine = path.open();
+  FragmentRef found;
+  CHECK(get(*engine, key, &found) == 'a');
+  CHECK(found == ref);
+  CHECK(get(*engine, removed) == 0);
+  CHECK(get(*engine, unpublished) == 0);
+
+  // This time the database has to be asked what it is that is removed.
+  engine->remove(key, {
+                        .words = {ref.words[0] + 1, 0}
+  });
+  CHECK(get(*engine, key) == 'a');
+  engine->remove(key, ref);
+  CHECK(get(*engine, key) == 0);
+  engine = nullptr;
+  engine = path.open();
+  CHECK(get(*engine, key) == 0);
+}
+
+TEST_CASE("Only what is still in a database is replaced", "[cache][hashdb]")
+{
+  TempPath          path;
+  CacheKey const    key = make_key(1), other = make_key(2);
+  auto              engine = path.open();
+  FragmentRef const old    = store(*engine, key, other, 'a');
+  REQUIRE(publish(*engine, {
+                             {.key = key, .ref = old}
+  }) == PublishStatus::DONE);
+  bool const is_reopened = GENERATE(false, true);
+  CAPTURE(is_reopened);
+  if (is_reopened) {
+    engine = nullptr;
+    engine = path.open();
+  }
+
+  // The old head is published by another key in the same step.
+  FragmentRef const head = store(*engine, key, key, 'b');
+  REQUIRE(publish(*engine, {
+                             {.key = key, .ref = head, .old = old, .needs_old = true},
+                             {.key = other, .ref = old}
+  }) == PublishStatus::DONE);
+  FragmentRef const late = store(*engine, key, key, 'c');
+  CHECK(publish(*engine, {
+                           {.key = key, .ref = late, .old = old, .needs_old = true}
+  }) == PublishStatus::REFUSED);
+  for (int i = 0; i < 2; ++i) {
+    CHECK(get(*engine, key) == 'b');
+    CHECK(get(*engine, other) == 'a');
+    engine = nullptr;
+    engine = path.open();
+  }
+}
+
+TEST_CASE("The last of many changes is what a database keeps", "[cache][hashdb]")
+{
+  constexpr int            N_KEYS    = 10;
+  constexpr int            N_CHANGES = 100;
+  TempPath                 path;
+  auto                     engine = path.open();
+  std::vector<FragmentRef> refs(N_KEYS);
+  for (int i = 0; i < N_CHANGES; ++i) {
+    char const fill = 'a' + i % 26;
+    for (int k = 0; k < N_KEYS; ++k) {
+      CacheKey const key = make_key(k);
+      if (i % 7 == k % 7) {
+        engine->remove(key, std::exchange(refs[k], {}));
+      } else {
+        FragmentRef const ref = store(*engine, key, key, fill);
+        REQUIRE(publish(*engine, {
+                                   {.key = key, .ref = ref, .old = refs[k], .needs_old = bool(refs[k])}
+        }) == PublishStatus::DONE);
+        refs[k] = ref;
+      }
+      CHECK(get(*engine, key) == (refs[k] ? fill : 0));
+    }
+  }
+  engine = nullptr;
+  engine = path.open();
+  for (int k = 0; k < N_KEYS; ++k) {
+    CAPTURE(k);
+    FragmentRef found;
+    CHECK(get(*engine, make_key(k), &found) == (refs[k] ? 'a' + (N_CHANGES - 1) % 26 : 0));
+    CHECK(found == refs[k]);
+  }
+}
+
+TEST_CASE("A database that cannot be opened is a failed engine", "[cache][hashdb]")
+{
+  HashDbEngine engine{
+    {.path = "/not/a/directory/db", .size = DB_SIZE}
+  };
+  CHECK(engine.has_failed());
+  CHECK(get(engine, make_key(1)) == 0);
+}
+
+TEST_CASE("The cache works with fragments in a database", "[cache][hashdb]")
+{
+  static TempPath path;
+  init_cache(256 * 1024 * 1024);
+  this_ethread()->schedule_imm(new EngineScript([] { return path.open(); }, HAS_SCAN));
+  this_thread()->execute();
+}

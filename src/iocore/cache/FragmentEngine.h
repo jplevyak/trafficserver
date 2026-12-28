@@ -322,6 +322,9 @@ public:
   /// Whether what it stores to is broken, so that objects have to go elsewhere.
   virtual bool has_failed() const = 0;
 
+  /// Save what is to be there after a restart. Others can go on to call this, but what they change can be lost.
+  virtual void close() = 0;
+
   /// Any fragment that is stored has to keep to these. They can change at any time.
   virtual FragmentSizes sizes() const = 0;
 

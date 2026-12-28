@@ -248,7 +248,18 @@ Store::read_config()
     vol->ram_cache_cutoff    = vv.ram_cache_cutoff;
     vol->avg_obj_size        = vv.avg_obj_size;
     vol->fragment_size       = vv.fragment_size;
-    vol->engine              = vv.engine == "memory" ? EngineType::MEMORY : EngineType::STRIPE;
+    if (vv.engine == "memory") {
+      vol->engine = EngineType::MEMORY;
+    } else if (vv.engine == "hashdb") {
+#if TS_USE_HASHDB
+      vol->engine = EngineType::HASHDB;
+      vol->path   = Layout::get()->relative(vv.path);
+#else
+      delete vol;
+      return Result::failure("failed to load %s: volume %d has the engine hashdb, which this was built without",
+                             ts::filename::STORAGE, vv.id);
+#endif
+    }
     for (auto const &sr : vv.spans) {
       ConfigVol::Span span;
       span.use                 = sr.use;

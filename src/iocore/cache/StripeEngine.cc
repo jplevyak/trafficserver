@@ -1032,6 +1032,12 @@ StripeEngine::has_failed() const
   return DISK_BAD(_stripe->disk);
 }
 
+void
+StripeEngine::close()
+{
+  // sync_cache_dir_on_shutdown() does that for all stripes of a disk in turn.
+}
+
 bool
 StripeEngine::is_behind() const
 {

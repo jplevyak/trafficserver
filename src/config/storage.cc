@@ -68,6 +68,7 @@ constexpr char KEY_ENGINE[]           = "engine";
 
 constexpr char    ENGINE_STRIPE[]    = "stripe";
 constexpr char    ENGINE_MEMORY[]    = "memory";
+constexpr char    ENGINE_HASHDB[]    = "hashdb";
 constexpr int64_t MIN_ENGINE_SIZE_MB = 128; ///< The same as for a volume of stripes.
 
 // YAML key names - volume span refs
@@ -78,8 +79,8 @@ constexpr int MAX_VOLUME_IDX = 255;
 std::set<std::string> const valid_cache_keys  = {KEY_SPANS, KEY_VOLUMES};
 std::set<std::string> const valid_span_keys   = {KEY_NAME, KEY_PATH, KEY_SIZE, KEY_HASH_SEED};
 std::set<std::string> const valid_volume_keys = {
-  KEY_ID,           KEY_SCHEME,        KEY_SIZE,  KEY_RAM_CACHE, KEY_RAM_CACHE_SIZE, KEY_RAM_CACHE_CUTOFF,
-  KEY_AVG_OBJ_SIZE, KEY_FRAGMENT_SIZE, KEY_SPANS, KEY_ENGINE};
+  KEY_ID,    KEY_SCHEME, KEY_SIZE, KEY_RAM_CACHE, KEY_RAM_CACHE_SIZE, KEY_RAM_CACHE_CUTOFF, KEY_AVG_OBJ_SIZE, KEY_FRAGMENT_SIZE,
+  KEY_SPANS, KEY_ENGINE, KEY_PATH};
 std::set<std::string> const valid_spanref_keys = {KEY_USE, KEY_SIZE};
 
 /**
@@ -583,9 +584,13 @@ template <> struct convert<config::StorageVolumeEntry> {
       }
     }
 
+    if (node[KEY_PATH]) {
+      vol.path = node[KEY_PATH].as<std::string>();
+    }
+
     if (node[KEY_ENGINE]) {
       vol.engine = node[KEY_ENGINE].as<std::string>();
-      if (vol.engine != ENGINE_STRIPE && vol.engine != ENGINE_MEMORY) {
+      if (vol.engine != ENGINE_STRIPE && vol.engine != ENGINE_MEMORY && vol.engine != ENGINE_HASHDB) {
         throw ParserException(node.Mark(), "invalid 'engine' value: " + vol.engine);
       }
       if (vol.engine != ENGINE_STRIPE) {
@@ -596,6 +601,9 @@ template <> struct convert<config::StorageVolumeEntry> {
           throw ParserException(node.Mark(), "a volume with the engine '" + vol.engine + "' needs a 'size' of at least 128M");
         }
       }
+    }
+    if (vol.path.empty() == (vol.engine == ENGINE_HASHDB)) {
+      throw ParserException(node.Mark(), "a volume needs a 'path' with the engine 'hashdb', and has none otherwise");
     }
 
     return true;
@@ -680,8 +688,9 @@ StorageParser::parse_content(std::string_view content)
         return {result, swoc::Errata(ERRATA_ERROR_SEV, "expected sequence for 'cache.volumes'")};
       }
 
-      int           total_percent = 0;
-      std::set<int> seen_ids;
+      int                   total_percent = 0;
+      std::set<int>         seen_ids;
+      std::set<std::string> seen_paths;
 
       for (auto const &v : vols_node) {
         // Warn about unknown keys in each volume.
@@ -700,6 +709,10 @@ StorageParser::parse_content(std::string_view content)
           return {result, swoc::Errata(ERRATA_ERROR_SEV, "duplicate volume id {} at line {}", vol.id, v.Mark().line + 1)};
         }
         seen_ids.insert(vol.id);
+        if (!vol.path.empty() && !seen_paths.insert(vol.path).second) {
+          return {result,
+                  swoc::Errata(ERRATA_ERROR_SEV, "volume {} at line {} has the path of another volume", vol.id, v.Mark().line + 1)};
+        }
 
         if (vol.size.in_percent) {
           total_percent += vol.size.percent;
@@ -826,6 +839,9 @@ StorageMarshaller::to_yaml(StorageConfig const &config)
       if (vol.engine != ENGINE_STRIPE) {
         out << YAML::Key << KEY_ENGINE << YAML::Value << vol.engine;
       }
+      if (!vol.path.empty()) {
+        out << YAML::Key << KEY_PATH << YAML::Value << vol.path;
+      }
       if (!vol.spans.empty()) {
         out << YAML::Key << KEY_SPANS << YAML::Value << YAML::BeginSeq;
         for (auto const &sr : vol.spans) {
@@ -898,6 +914,9 @@ StorageMarshaller::to_json(StorageConfig const &config)
       }
       if (vol.engine != ENGINE_STRIPE) {
         out << YAML::Key << KEY_ENGINE << YAML::Value << vol.engine;
+      }
+      if (!vol.path.empty()) {
+        out << YAML::Key << KEY_PATH << YAML::Value << vol.path;
       }
       if (!vol.spans.empty()) {
         out << YAML::Key << KEY_SPANS << YAML::Value << YAML::BeginSeq;

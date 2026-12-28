@@ -73,6 +73,7 @@ struct StorageVolumeEntry {
   int                  avg_obj_size     = -1;
   int                  fragment_size    = -1;
   std::string          engine           = "stripe"; ///< What stores the objects. Only stripes are on spans.
+  std::string          path;                        ///< Where an engine that is not on spans stores them, if it needs that.
   std::vector<SpanRef> spans;
 };
 

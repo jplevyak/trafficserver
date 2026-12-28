@@ -121,7 +121,7 @@ extern ConfigVolumes   config_volumes;
 
 static const int DEFAULT_CACHE_OPTIONS = (O_RDWR);
 
-// A volume without disks is divided so that threads seldom wait for the same lock.
+// A volume in memory is divided so that threads seldom wait for the same lock.
 static constexpr int64_t MIN_SHARD_MB = 128;
 static constexpr int64_t MAX_SHARDS   = 16;
 
@@ -1070,7 +1070,11 @@ cplist_reconfigure()
         new_cp->scheme     = config_vol->scheme;
         new_cp->engine     = config_vol->engine;
         new_cp->size       = (static_cast<off_t>(config_vol->size.absolute_value) * 1024 * 1024) / STORE_BLOCK_SIZE;
-        new_cp->num_vols   = std::clamp<int64_t>(config_vol->size.absolute_value / MIN_SHARD_MB, 1, MAX_SHARDS);
+        new_cp->path       = config_vol->path;
+        new_cp->num_vols   = 1;
+        if (config_vol->engine == EngineType::MEMORY) {
+          new_cp->num_vols = std::clamp<int64_t>(config_vol->size.absolute_value / MIN_SHARD_MB, 1, MAX_SHARDS);
+        }
         cp_list.enqueue(new_cp);
         cp_list_len++;
         config_vol->cachep = new_cp;
@@ -1328,6 +1332,7 @@ register_cache_stats(CacheStatsBlock *rsb, const std::string &prefix)
 void
 cplist_apply_config_settings(CacheVol *cp, const ConfigVol *config_vol)
 {
+  // The other engines have no RAM cache.
   cp->ramcache_enabled = config_vol->ramcache_enabled && config_vol->engine == EngineType::STRIPE;
   cp->avg_obj_size     = config_vol->avg_obj_size;
   cp->fragment_size    = config_vol->fragment_size;

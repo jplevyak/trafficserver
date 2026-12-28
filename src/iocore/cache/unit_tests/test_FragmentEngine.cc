@@ -130,6 +130,11 @@ public:
     return false;
   }
 
+  void
+  close() override
+  {
+  }
+
   FragmentSizes
   sizes() const override
   {

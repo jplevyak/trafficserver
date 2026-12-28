@@ -30,6 +30,7 @@
 #include "tscore/List.h"
 
 #include <cstdint>
+#include <string>
 #include <sys/types.h>
 
 struct CacheShard;
@@ -39,16 +40,18 @@ struct DiskStripe;
 enum class EngineType {
   STRIPE, ///< Disks, which are divided into stripes.
   MEMORY,
+  HASHDB, ///< A database in a file or a device.
 };
 
 struct CacheVol {
-  int          vol_number       = -1;
-  CacheType    scheme           = CacheType::NONE;
-  off_t        size             = 0;
-  int          num_vols         = 0;
-  int          avg_obj_size     = -1; // Defer to the records.config if not overriden
-  int          fragment_size    = -1; // Defer to the records.config if not overriden
-  EngineType   engine           = EngineType::STRIPE;
+  int          vol_number    = -1;
+  CacheType    scheme        = CacheType::NONE;
+  off_t        size          = 0;
+  int          num_vols      = 0;
+  int          avg_obj_size  = -1; // Defer to the records.config if not overriden
+  int          fragment_size = -1; // Defer to the records.config if not overriden
+  EngineType   engine        = EngineType::STRIPE;
+  std::string  path; ///< For @c EngineType::HASHDB.
   bool         ramcache_enabled = true;
   int64_t      ram_cache_size   = -1;      // Per-volume RAM cache size (-1 = use shared allocation)
   int64_t      ram_cache_cutoff = -1;      // Per-volume RAM cache cutoff (-1 = use global cutoff)

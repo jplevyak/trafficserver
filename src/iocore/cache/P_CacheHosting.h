@@ -307,12 +307,13 @@ struct ConfigVol {
   };
   using Spans = std::vector<Span>;
 
-  int        number           = 0;
-  CacheType  scheme           = CacheType::NONE;
-  bool       ramcache_enabled = true;
-  EngineType engine           = EngineType::STRIPE; ///< Any other has an absolute size and no spans.
-  Size       size{};
-  Spans      spans{};
+  int         number           = 0;
+  CacheType   scheme           = CacheType::NONE;
+  bool        ramcache_enabled = true;
+  EngineType  engine           = EngineType::STRIPE; ///< Any other has an absolute size and no spans.
+  std::string path;                                  ///< For @c EngineType::HASHDB, complete.
+  Size        size{};
+  Spans       spans{};
 
   int     avg_obj_size     = -1;
   int     fragment_size    = -1;
