@@ -1448,10 +1448,10 @@ OpenReadStartHeadTest::add_cases()
         return;
       }
 
-      using enum StripeEngine::Search::Next;
+      using Next = StripeEngine::Search::Next;
       StripeLockHolder holder(_stripe->mutex.get());
       REQUIRE(holder.held());
-      int const ret = deliver(vc, FragmentKind::HEAD, *first, data, c.head == Head::CORRUPT ? CORRUPT : FIND);
+      int const ret = deliver(vc, FragmentKind::HEAD, *first, data, c.head == Head::CORRUPT ? Next::CORRUPT : Next::FIND);
       EXPECT(ret == EVENT_CONT);
       EXPECT((*reader)->calls == 0);
       EXPECT(vc->fragment_read.is_waiting());

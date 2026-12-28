@@ -28,10 +28,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 // Required by main.h
 int  cache_vols           = 1;
@@ -285,7 +287,9 @@ public:
   run_and_wait()
   {
     eventProcessor.schedule_imm(this, ET_CALL);
-    _is_done.wait(false);
+    while (!_is_done) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
 
 private:
@@ -294,7 +298,6 @@ private:
   {
     _write.copy_to_write_buffer();
     _is_done = true;
-    _is_done.notify_one();
     return EVENT_DONE;
   }
 
