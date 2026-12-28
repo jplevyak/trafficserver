@@ -120,8 +120,8 @@ public:
   next_step(int /* event ATS_UNUSED */, void * /* e ATS_UNUSED */)
   {
     {
-      OpenDir::Lock lock{_stripe->open_dir, _first_key};
-      if (_stripe->open_read(&_first_key) != nullptr) {
+      OpenDir::Lock lock{_stripe->shard.open_dir, _first_key};
+      if (_stripe->shard.open_read(_first_key) != nullptr) {
         this_ethread()->schedule_in(this, HRTIME_MSECONDS(5));
         return 0;
       }
@@ -225,7 +225,7 @@ private:
   void
   _finish_writer(int error = -1)
   {
-    _stripe    = _wt->vc->stripe;
+    _stripe    = stripe_of(*_wt->vc);
     _first_key = _wt->vc->first_key;
     _close(_wt, error);
     this_ethread()->schedule_imm(this);

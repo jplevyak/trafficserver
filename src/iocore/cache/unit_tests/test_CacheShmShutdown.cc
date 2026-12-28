@@ -194,7 +194,7 @@ TEST_CASE("StripeSM::shutdown marks the stripe untrusted without touching the di
   CacheVol cache_vol;
   {
     StripeSM stripe{&disk, 10, 0};
-    stripe.cache_vol = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
 
     auto *file{attach_tmpfile_to_stripe(stripe)};
 
@@ -358,7 +358,7 @@ TEST_CASE("StripeSM::shutdown marks a bad disk's stripe without writing to it", 
   CacheVol cache_vol;
   {
     StripeSM stripe{&disk, 10, 0};
-    stripe.cache_vol = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
 
     auto *file{attach_tmpfile_to_stripe(stripe)};
     REQUIRE(CacheShm::is_shm_pointer(stripe.directory.raw_dir));
@@ -408,7 +408,7 @@ TEST_CASE("A small stripe's directory validates with in-use entries", "[cache][s
   CacheVol cache_vol;
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     attach_tmpfile_to_stripe(stripe);
     // clear_dir() seeds header->sector_size from the disk, and the validator rejects 0.
     disk.hw_sector_size = 512;
@@ -446,7 +446,7 @@ TEST_CASE("A directory entry starting past the stripe fails the attach gate", "[
   CacheVol cache_vol;
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol    = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     disk.hw_sector_size = 512;
     attach_tmpfile_to_stripe(stripe);
     stripe.clear_dir();
@@ -485,7 +485,7 @@ TEST_CASE("A cyclic segment free list fails the attach gate", "[cache][shm]")
   CacheVol cache_vol;
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol    = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     disk.hw_sector_size = 512;
     attach_tmpfile_to_stripe(stripe);
     stripe.clear_dir();
@@ -522,7 +522,7 @@ TEST_CASE("An entry unlinked from the free list but never filled fails the attac
   CacheVol cache_vol;
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol    = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     disk.hw_sector_size = 512;
     attach_tmpfile_to_stripe(stripe);
     stripe.clear_dir();
@@ -565,7 +565,7 @@ TEST_CASE("An empty entry linked into a bucket chain fails the attach gate", "[c
   CacheVol cache_vol;
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol    = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     disk.hw_sector_size = 512;
     attach_tmpfile_to_stripe(stripe);
     stripe.clear_dir();
@@ -611,7 +611,7 @@ TEST_CASE("An unquiesced write cursor fails the attach gate on its own", "[cache
   CacheVol cache_vol;
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol    = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     disk.hw_sector_size = 512;
     attach_tmpfile_to_stripe(stripe);
     stripe.clear_dir();
@@ -644,7 +644,7 @@ TEST_CASE("StripeSM::shutdown syncs the directory when the agg flush fails", "[c
   CacheVol cache_vol;
   {
     AggStripe stripe{&disk, 10, 0};
-    stripe.cache_vol = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
 
     auto *file{attach_tmpfile_to_stripe(stripe)};
     REQUIRE(CacheShm::is_shm_pointer(stripe.directory.raw_dir));
@@ -738,7 +738,7 @@ TEST_CASE("An entry inserted after the shutdown snapshot does not survive the ne
 
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     attach_tmpfile_to_stripe(stripe);
     REQUIRE(CacheShm::is_shm_pointer(stripe.directory.raw_dir));
 
@@ -784,8 +784,8 @@ TEST_CASE("An entry inserted after the shutdown snapshot does not survive the ne
         REQUIRE(stripe.get_agg_buf_pos() > 0);
 
         // The writer's callback inserts once its Doc is in the buffer, with no AIO issued yet.
-        REQUIRE(stripe.fragments->publish(key, {
-                                                 {key, writer.fragment_write->ref}
+        REQUIRE(stripe.shard.fragments->publish(key, {
+                                                       {key, writer.fragment_write->ref}
         }) == PublishStatus::DONE);
         REQUIRE(count_unflushed_entries(stripe) == 1);
       }
@@ -802,7 +802,7 @@ TEST_CASE("An entry inserted after the shutdown snapshot does not survive the ne
 
   {
     GateStripe stripe{&disk, 10, 0};
-    stripe.cache_vol = &cache_vol;
+    stripe.set_cache_vol(&cache_vol);
     REQUIRE(CacheShm::is_shm_pointer(stripe.directory.raw_dir));
     REQUIRE(stripe.directory.header->magic == STRIPE_MAGIC);
     REQUIRE(stripe.directory.header->write_pos == snapshot_write_pos);

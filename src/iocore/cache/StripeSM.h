@@ -27,6 +27,7 @@
 #include "P_CacheDisk.h"
 #include "P_RamCache.h"
 #include "AggregateWriteBuffer.h"
+#include "CacheShard.h"
 #include "PreservationTable.h"
 #include "Stripe.h"
 #include "StripeEngine.h"
@@ -48,8 +49,6 @@
 #define STRIPE_HASH_EMPTY            0xFFFF
 #define STRIPE_HASH_ALLOC_SIZE       (8 * 1024 * 1024) // one chance per this unit
 #define LOOKASIDE_SIZE               256
-#define AIO_NOT_IN_PROGRESS          -1
-#define AIO_AGG_WRITE_IN_PROGRESS    -2
 #define AUTO_SIZE_RAM_CACHE          -1       // 1-1 with directory size
 #define DEFAULT_TARGET_FRAGMENT_SIZE 1048576; // 1MB. Note: Should not exclude sizeof(Doc)
 #define STORE_BLOCKS_PER_STRIPE      (STRIPE_BLOCK_SIZE / STORE_BLOCK_SIZE)
@@ -131,10 +130,9 @@ public:
 
   CacheDisk *disk{};
 
-  OpenDir              open_dir;
   RamCache            *ram_cache = nullptr;
-  StripeEngine         stripe_engine{this, &open_dir};
-  FragmentEngine      *fragments = &stripe_engine; ///< Where the fragments of objects are read from.
+  CacheShard           shard{disk->path, fd}; ///< Has the objects that are stored here.
+  StripeEngine         stripe_engine{this, &shard.open_dir};
   DLL<EvacuationBlock> lookaside[LOOKASIDE_SIZE];
   StripeEvacuator     *doc_evacuator = nullptr; ///< For the fragment that is being read so that it can be moved.
 
@@ -157,12 +155,13 @@ public:
 
   int recover_data();
 
-  /// The caller has the OpenDir::Lock of the object. The others here take it.
-  int open_write(CacheVC *cont, int allow_if_writers, int max_writers);
-  int open_write_lock(CacheVC *cont, int allow_if_writers, int max_writers);
-  int close_write(CacheVC *cont);
-  /// The caller has the OpenDir::Lock of the object, and the result is only good while it has that.
-  OpenDirEntry *open_read(const CryptoHash *key) const;
+  /// Make this, and the objects in it, part of a volume.
+  void
+  set_cache_vol(CacheVol *vol)
+  {
+    cache_vol       = vol;
+    shard.cache_vol = vol;
+  }
 
   /** Look for a directory entry without the stripe lock.
 
@@ -353,12 +352,6 @@ StripeSM::cancel_trigger()
     trigger->cancel_action();
     trigger = nullptr;
   }
-}
-
-inline OpenDirEntry *
-StripeSM::open_read(const CryptoHash *key) const
-{
-  return open_dir.open_read(key);
 }
 
 inline Presence

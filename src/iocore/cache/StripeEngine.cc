@@ -451,7 +451,7 @@ StripeEngine::_advance(FragmentRead &read, Search &search)
     {
       STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
       if (!lock.is_locked()) {
-        count_stripe_lock_contention(_stripe);
+        count_stripe_lock_contention(_stripe->cache_vol);
         return Step::STRIPE_BUSY;
       }
 
@@ -657,7 +657,7 @@ private:
   void
   _retry()
   {
-    count_stripe_lock_contention(_stripe);
+    count_stripe_lock_contention(_stripe->cache_vol);
     _trigger = this_ethread()->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
   }
 
@@ -850,7 +850,7 @@ StripeEngine::_with_lock(F f)
       {
         STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
         if (!lock.is_locked()) {
-          count_stripe_lock_contention(_stripe);
+          count_stripe_lock_contention(_stripe->cache_vol);
           this_ethread()->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
           return EVENT_CONT;
         }
@@ -868,7 +868,7 @@ StripeEngine::_with_lock(F f)
   if (lock.is_locked()) {
     f();
   } else {
-    count_stripe_lock_contention(_stripe);
+    count_stripe_lock_contention(_stripe->cache_vol);
     this_ethread()->schedule_in_local(new Later(_stripe, std::move(f)), HRTIME_MSECONDS(cache_config_mutex_retry_delay));
   }
 }
@@ -899,7 +899,7 @@ StripeWrite::_queue()
 {
   STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
   if (!lock.is_locked()) {
-    count_stripe_lock_contention(_stripe);
+    count_stripe_lock_contention(_stripe->cache_vol);
     SET_HANDLER(&StripeWrite::_retry);
     this_ethread()->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
     return false;
@@ -1016,4 +1016,10 @@ void
 StripeEngine::release(FragmentRef ref)
 {
   this->_with_lock([this, dir = entry_of(ref)] { _stripe->get_preserved_dirs().release(dir); });
+}
+
+bool
+StripeEngine::is_locked_here() const
+{
+  return _stripe->mutex->thread_holding == this_ethread();
 }

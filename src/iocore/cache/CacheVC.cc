@@ -241,16 +241,16 @@ CacheVC::removeEvent(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   cancel_trigger();
   if (_action.cancelled) {
     if (od) {
-      stripe->close_write(this);
+      shard->close_write(this);
     }
     goto Lfree;
   }
   {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     if (!f.remove_aborted_writers) {
-      if (stripe->open_write(this, true, 1)) {
+      if (shard->open_write(this, true, 1)) {
         // writer  exists
-        OpenDirEntry *writers_od = stripe->open_read(&key);
+        OpenDirEntry *writers_od = shard->open_read(key);
         ink_release_assert(writers_od);
         writers_od->dont_update_directory = true;
       } else {
@@ -259,7 +259,7 @@ CacheVC::removeEvent(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       f.remove_aborted_writers = 1;
     }
     // One that is publishing the head did not see that it should not, so wait for it and remove that head.
-    if (OpenDirEntry const *writers_od = stripe->open_read(&key); writers_od && writers_od->is_publishing) {
+    if (OpenDirEntry const *writers_od = shard->open_read(key); writers_od && writers_od->is_publishing) {
       VC_SCHED_LOCK_RETRY();
     }
   }
@@ -267,23 +267,23 @@ CacheVC::removeEvent(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     return EVENT_CONT;
   }
   if (fragment_read.status == FragmentStatus::FOUND) {
-    PublishStatus const status = stripe->fragments->publish(key, {
-                                                                   {key, {}, fragment_read.ref, true}
+    PublishStatus const status = shard->fragments->publish(key, {
+                                                                  {key, {}, fragment_read.ref, true}
     });
     if (status == PublishStatus::BUSY) {
       VC_SCHED_LOCK_RETRY();
     }
     if (status == PublishStatus::DONE) {
       if (od) {
-        stripe->close_write(this);
+        shard->close_write(this);
       }
       goto Lremoved;
     }
   }
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Remove)].failure);
   if (od) {
-    stripe->close_write(this);
+    shard->close_write(this);
   }
   _action.call_back(CACHE_EVENT_REMOVE_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
   goto Lfree;
@@ -301,7 +301,7 @@ CacheVC::scanStripe(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     return free_CacheVC(this);
   }
 
-  StripeSM *const                              last = stripe;
+  CacheShard *const                            last = shard;
   ReplaceablePtr<CacheHostTable>::ScopedReader hosttable(&theCache->hosttable);
 
   const CacheHostRecord *rec = hosttable->getGenHostRec();
@@ -313,34 +313,22 @@ CacheVC::scanStripe(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     }
   }
 
-  if (!stripe) {
-    if (!rec->num_vols) {
-      goto Ldone;
-    }
-    stripe = rec->stripes[0];
-  } else {
-    for (int i = 0; i < rec->num_vols - 1; i++) {
-      if (stripe == rec->stripes[i]) {
-        stripe = rec->stripes[i + 1];
-        goto Lcont;
-      }
-    }
-    goto Ldone;
+  CacheShard *const next = rec->next_shard(last);
+  if (!next) {
+    _action.call_back(CACHE_EVENT_SCAN_DONE, nullptr);
+    return free_CacheVC(this);
   }
-Lcont:
+  shard = next;
   // free_CacheVC() takes this out of the count of the volume that it has then.
   if (last) {
     ts::Metrics::Gauge::decrement(last->cache_vol->vol_rsb.status[op_type].active);
   } else {
     ts::Metrics::Gauge::increment(cache_rsb.status[op_type].active);
   }
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[op_type].active);
+  ts::Metrics::Gauge::increment(shard->cache_vol->vol_rsb.status[op_type].active);
   SET_HANDLER(&CacheVC::scanObject);
   eventProcessor.schedule_in(this, HRTIME_MSECONDS(scan_msec_delay));
   return EVENT_CONT;
-Ldone:
-  _action.call_back(CACHE_EVENT_SCAN_DONE, nullptr);
-  return free_CacheVC(this);
 }
 
 /// Offer the alternates of one object after another, and change those that the user wants changed.
@@ -354,7 +342,7 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     return this->end_scan();
   }
   while (true) {
-    if (scan->status == FragmentStatus::NONE && !stripe->fragments->next(*scan)) {
+    if (scan->status == FragmentStatus::NONE && !shard->fragments->next(*scan)) {
       return EVENT_CONT;
     }
     if (scan->status == FragmentStatus::ABSENT) {
@@ -392,7 +380,7 @@ CacheVC::scanObject(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       }
       key = vector.get(i)->object_key();
       // Not offering one whose body is lost saves the user from a change that does nothing.
-      if (!(key == part.key) && !stripe->fragments->may_have(key)) {
+      if (!(key == part.key) && !shard->fragments->may_have(key)) {
         continue;
       }
       // The user can set another alternate for this one, which gets its key from here.
@@ -466,7 +454,7 @@ int
 CacheVC::end_scan()
 {
   alternate.destroy();
-  stripe->fragments->cancel(*scan);
+  shard->fragments->cancel(*scan);
   return free_CacheVC(this);
 }
 
@@ -501,9 +489,9 @@ CacheVC::scanOpenWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     }
   }
   {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     Dbg(dbg_ctl_cache_scan, "trying for writer lock");
-    if (stripe->open_write(this, false, 1)) {
+    if (shard->open_write(this, false, 1)) {
       writer_lock_retry++;
       trigger = mutex->thread_holding->schedule_in_local(this, scan_msec_delay);
       return EVENT_CONT;
@@ -544,7 +532,7 @@ CacheVC::scanUpdateDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
       VC_SCHED_LOCK_RETRY();
     }
   }
-  stripe->close_write(this);
+  shard->close_write(this);
   if (status == PublishStatus::REFUSED && !_action.call_back(CACHE_EVENT_SCAN_OPERATION_FAILED, nullptr)) {
     return this->end_scan();
   }

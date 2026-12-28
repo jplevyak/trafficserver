@@ -102,7 +102,7 @@ public:
   WaitingVC(StripeSM *stripe)
   {
     SET_HANDLER(&WaitingVC::handle_call);
-    this->stripe = stripe;
+    this->shard = &stripe->shard;
   }
 
   void

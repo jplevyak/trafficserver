@@ -27,6 +27,7 @@ add_library(
     CacheHosting.cc
     CacheProcessor.cc
     CacheRead.cc
+    CacheShard.cc
     CacheShm.cc
     CacheVC.cc
     CacheWrite.cc

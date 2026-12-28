@@ -111,6 +111,7 @@ public:
   void          cancel(FragmentScan &scan) override;
   void          keep(FragmentRef ref) override;
   void          release(FragmentRef ref) override;
+  bool          is_locked_here() const override;
 
   /// Continue a search from any point, otherwise as read().
   bool resume(FragmentRead &read, Search &&search);

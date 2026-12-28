@@ -128,7 +128,7 @@ struct TestStripe {
 
   TestStripe()
   {
-    sm.cache_vol = &vol;
+    sm.set_cache_vol(&vol);
     for (CacheStatsBlock *rsb : {&cache_rsb, &vol.vol_rsb}) {
       rsb->ram_cache_bytes               = ts::Metrics::Gauge::createPtr("unit_test.split.bytes");
       rsb->ram_cache_hits                = ts::Metrics::Counter::createPtr("unit_test.split.hits");

@@ -27,6 +27,7 @@
 #include "P_CacheDir.h"
 #include "P_CacheDisk.h"
 #include "P_CacheStats.h"
+#include "P_CacheVol.h"
 
 #include "iocore/cache/Store.h"
 
@@ -51,25 +52,6 @@
 
 // This is defined here so CacheVC can avoid including StripeSM.h.
 #define RECOVERY_SIZE EVACUATION_SIZE // 8MB
-
-struct CacheVol {
-  int          vol_number       = -1;
-  CacheType    scheme           = CacheType::NONE;
-  off_t        size             = 0;
-  int          num_vols         = 0;
-  int          avg_obj_size     = -1; // Defer to the records.config if not overriden
-  int          fragment_size    = -1; // Defer to the records.config if not overriden
-  bool         ramcache_enabled = true;
-  int64_t      ram_cache_size   = -1; // Per-volume RAM cache size (-1 = use shared allocation)
-  int64_t      ram_cache_cutoff = -1; // Per-volume RAM cache cutoff (-1 = use global cutoff)
-  StripeSM   **stripes          = nullptr;
-  DiskStripe **disk_stripes     = nullptr;
-  LINK(CacheVol, link);
-  // per volume stats
-  CacheStatsBlock vol_rsb;
-
-  CacheVol() {}
-};
 
 class Stripe
 {

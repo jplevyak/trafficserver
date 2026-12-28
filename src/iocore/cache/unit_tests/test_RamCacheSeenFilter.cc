@@ -74,7 +74,7 @@ const PolicyCase policy_cases[] = {
 void
 wire_stripe(StripeSM &stripe, CacheVol &cache_vol)
 {
-  stripe.cache_vol = &cache_vol;
+  stripe.set_cache_vol(&cache_vol);
 
   cache_rsb.ram_cache_bytes          = ts::Metrics::Gauge::createPtr("unit_test.seen.ram_cache.bytes");
   cache_rsb.ram_cache_hits           = ts::Metrics::Counter::createPtr("unit_test.seen.ram_cache.hits");

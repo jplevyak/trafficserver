@@ -110,6 +110,10 @@ struct CacheVC;
 
 // OpenDir
 
+// For the file of an AIOCallback that is not in use.
+#define AIO_NOT_IN_PROGRESS       -1
+#define AIO_AGG_WRITE_IN_PROGRESS -2 ///< Waits for the engine, not for a file.
+
 #define OPEN_DIR_BUCKETS   4096
 #define OPEN_DIR_LOCKS     256
 #define OPEN_DIR_OCCUPANCY 4096

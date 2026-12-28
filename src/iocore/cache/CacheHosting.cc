@@ -22,7 +22,7 @@
  */
 
 #include "P_CacheHosting.h"
-#include "Stripe.h"
+#include "StripeSM.h"
 #include "iocore/cache/CacheDefs.h"
 #include "mgmt/config/ConfigContextDiags.h"
 #include "swoc/swoc_file.h"
@@ -563,6 +563,19 @@ void
 CacheHostRecord::UpdateMatch(CacheHostResult *r)
 {
   r->record = this;
+}
+
+CacheShard *
+CacheHostRecord::next_shard(CacheShard const *last) const
+{
+  int i = 0;
+  if (last) {
+    while (i < num_vols && &stripes[i]->shard != last) {
+      ++i;
+    }
+    ++i;
+  }
+  return i < num_vols ? &stripes[i]->shard : nullptr;
 }
 
 void

@@ -82,7 +82,7 @@ CacheVC::read_fragment(CacheKey const &fragment_key, FragmentKind kind)
     fragment_read.object_size   = doc_len;
     fragment_read.is_for_client = vio.op == VIO::READ;
     fragment_read.reader        = this;
-    return stripe->fragments->read(fragment_read);
+    return shard->fragments->read(fragment_read);
   }
   return !fragment_read.is_waiting();
 }
@@ -105,9 +105,9 @@ CacheVC::openReadFromWriterFailure(int event, Event *e)
   od = nullptr;
   vector.clear(false);
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   ts::Metrics::Counter::increment(cache_rsb.read_busy_failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_busy_failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.read_busy_failure);
   _action.call_back(event, e);
   free_CacheVC(this);
   return EVENT_DONE;
@@ -346,8 +346,8 @@ CacheVC::openReadFromWriter(int event, Event *e)
     od = nullptr; // only open for read so no need to close
     return free_CacheVC(this);
   }
-  OpenDir::Lock lock{stripe->open_dir, first_key};
-  od = stripe->open_read(&first_key); // The writer can have left since this was called.
+  OpenDir::Lock lock{shard->open_dir, first_key};
+  od = shard->open_read(first_key); // The writer can have left since this was called.
   if (!od) {
     lock.release();
     write_vc = nullptr;
@@ -441,7 +441,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
     vector.insert(&alternate);
     key                 = alternate.object_key();
     write_vc->f.readers = 1;
-    ATS_PROBE6(cache_rww_reader_attach, stripe->fd, first_key.slice64(0), reinterpret_cast<intptr_t>(this),
+    ATS_PROBE6(cache_rww_reader_attach, shard->fd, first_key.slice64(0), reinterpret_cast<intptr_t>(this),
                reinterpret_cast<intptr_t>(write_vc), n_writers, write_vc->total_len);
     if (!(write_vc->f.update && write_vc->total_len == 0)) {
       key = write_vc->earliest_key;
@@ -474,7 +474,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
         first_ref = earliest_ref = FragmentRef{};
         SET_HANDLER(&CacheVC::openReadFromWriterMain);
         ts::Metrics::Counter::increment(cache_rsb.read_busy_success);
-        ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_busy_success);
+        ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.read_busy_success);
 
         return callcont(CACHE_EVENT_OPEN_READ);
       }
@@ -511,7 +511,7 @@ CacheVC::openReadFromWriter(int event, Event *e)
   MUTEX_RELEASE(writer_lock);
   SET_HANDLER(&CacheVC::openReadFromWriterMain);
   ts::Metrics::Counter::increment(cache_rsb.read_busy_success);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_busy_success);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.read_busy_success);
   return callcont(CACHE_EVENT_OPEN_READ);
 }
 
@@ -572,7 +572,7 @@ CacheVC::openReadClose(int event, Event * /* e ATS_UNUSED */)
     }
     set_io_not_in_progress();
   }
-  FragmentEngine *fragments = stripe->fragments;
+  FragmentEngine *fragments = shard->fragments;
   fragments->cancel(fragment_read);
   if (f.hit_evacuate && closed > 0 && first_ref) {
     fragments->keep(first_ref);
@@ -614,7 +614,7 @@ CacheVC::openReadReadDone(int event, Event *e)
     }
     if (!had_other_object || writer_lock_retry < read_while_writer_max_retries(policy)) {
       DDbg(dbg_ctl_cache_read_agg, "%p: key: %X ReadRead retrying: %" PRId64, this, first_key.slice32(1), vio.ndone);
-      ATS_PROBE6(cache_rww_reader_starve, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), vio.ndone, doc_len,
+      ATS_PROBE6(cache_rww_reader_starve, shard->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), vio.ndone, doc_len,
                  writer_lock_retry);
       SET_HANDLER(&CacheVC::openReadNext);
       VC_SCHED_WRITER_RETRY(read_while_writer_retry_delay(policy)); // wait for writer
@@ -633,7 +633,7 @@ CacheVC::openReadReadDone(int event, Event *e)
   auto const url = policy ? policy->describe() : std::string{};
   Warning("Document %s truncated at %" PRId64 " of %" PRIu64 ", url[%s] .. clearing", earliest_key.toHexStr(text), vio.ndone,
           doc_len, url.c_str());
-  stripe->fragments->remove(earliest_key, earliest_ref);
+  shard->fragments->remove(earliest_key, earliest_ref);
   return calluser(VC_EVENT_ERROR);
 }
 
@@ -669,7 +669,7 @@ CacheVC::openReadNext(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
   cancel_trigger();
   // Look for the writer first. Otherwise it could write this fragment, and leave, after that was looked for.
   if (write_vc && !f.writer_left) {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     f.writer_left = writer_done();
   }
   SET_HANDLER(&CacheVC::openReadReadDone);
@@ -782,9 +782,9 @@ CacheVC::openReadMain(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
               part.data_end(), bytes, part.object_size, policy ? policy->describe().c_str() : "");
 
       ts::Metrics::Counter::increment(cache_rsb.read_seek_fail);
-      ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_seek_fail);
+      ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.read_seek_fail);
 
-      stripe->fragments->remove(earliest_key, earliest_ref);
+      shard->fragments->remove(earliest_key, earliest_ref);
       return calluser(VC_EVENT_ERROR);
     }
   }
@@ -833,7 +833,7 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
 {
   cancel_trigger();
   if (_action.cancelled) {
-    stripe->fragments->cancel(fragment_read);
+    shard->fragments->cancel(fragment_read);
     return openReadClose(EVENT_NONE, nullptr);
   }
   if (!this->read_fragment(key, FragmentKind::EARLIEST)) {
@@ -855,10 +855,10 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
     // read has detected that alternate does not exist in the cache.
     // rewrite the vector.
     if (!f.read_from_writer_called && has_alternates(frag_type)) {
-      OpenDir::Lock lock{stripe->open_dir, first_key};
+      OpenDir::Lock lock{shard->open_dir, first_key};
       // don't want any writers while we are evacuating the vector
       // If there is another writer then do not modify the vector.
-      if (!stripe->open_write(this, false, 1)) {
+      if (!shard->open_write(this, false, 1)) {
         bool const is_loaded = head_part.load_alternates(*write_vector);
         ink_assert(is_loaded && write_vector->count() > 0);
         // A vector that did not load may not have an alternate at this index.
@@ -868,8 +868,8 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
         // if the vector had one alternate, delete it's directory entry
         if (!is_loaded || !write_vector->count()) {
           lock.release();
-          stripe->fragments->remove(first_key, first_ref);
-          stripe->close_write(this);
+          shard->fragments->remove(first_key, first_ref);
+          shard->close_write(this);
         } else {
           part.clear();
           fragment_read.status = FragmentStatus::NONE;
@@ -907,13 +907,13 @@ CacheVC::openReadStartEarliest(int /* event ATS_UNUSED */, Event * /* e ATS_UNUS
     }
   }
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
   return free_CacheVC(this);
 Lsuccess:
   if (write_vc) {
     ts::Metrics::Counter::increment(cache_rsb.read_busy_success);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_busy_success);
+    ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.read_busy_success);
   }
   SET_HANDLER(&CacheVC::openReadMain);
   return callcont(CACHE_EVENT_OPEN_READ);
@@ -942,16 +942,16 @@ CacheVC::openReadVecWrite(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */
     alternate_index = CACHE_ALT_INDEX_DEFAULT;
     f.use_first_key = 0;
     vio.op          = VIO::READ;
-    stripe->close_write(this);
+    shard->close_write(this);
     vector.clear();
     // Start over rather than select from the vector in memory, as this case is rare.
     SET_HANDLER(&CacheVC::openReadStartHead);
     return openReadStartHead(EVENT_IMMEDIATE, nullptr);
   }
-  stripe->close_write(this);
+  shard->close_write(this);
 
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_ALT_MISS));
   return free_CacheVC(this);
 }
@@ -967,13 +967,13 @@ CacheVC::openReadStartHead(int event, Event *e)
   cancel_trigger();
   set_io_not_in_progress();
   if (_action.cancelled) {
-    stripe->fragments->cancel(fragment_read);
+    shard->fragments->cancel(fragment_read);
     return free_CacheVC(this);
   }
-  uint64_t const writers = stripe->open_dir.writers_of(key);
+  uint64_t const writers = shard->open_dir.writers_of(key);
   if (fragment_read.status == FragmentStatus::NONE && !f.read_from_writer_called && OpenDir::is_any(writers)) {
-    OpenDir::Lock lock{stripe->open_dir, key};
-    if (stripe->open_read(&key)) {
+    OpenDir::Lock lock{shard->open_dir, key};
+    if (shard->open_read(key)) {
       lock.release();
       if (f.lookup) {
         // A lookup fails while the document is being written.
@@ -1058,7 +1058,7 @@ CacheVC::openReadStartHead(int event, Event *e)
       Warning("OpenReadHead failed for cachekey %X : alternate content length doesn't match doc_len %" PRIu64, key.slice32(0),
               doc_len);
       ts::Metrics::Counter::increment(cache_rsb.read_invalid);
-      ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.read_invalid);
+      ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.read_invalid);
       err = ECACHE_BAD_META_DATA;
       goto Ldone;
     }
@@ -1099,11 +1099,11 @@ Lremove:
 Ldone:
   if (!f.lookup) {
     ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+    ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
     _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-err));
   } else {
     ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Lookup)].failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Lookup)].failure);
+    ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Lookup)].failure);
     _action.call_back(CACHE_EVENT_LOOKUP_FAILED, reinterpret_cast<void *>(-err));
   }
   return free_CacheVC(this);
@@ -1112,7 +1112,7 @@ Lsuccess:
   return callcont(CACHE_EVENT_OPEN_READ);
 Lookup:
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Lookup)].success);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Lookup)].success);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Lookup)].success);
   _action.call_back(CACHE_EVENT_LOOKUP, nullptr);
   return free_CacheVC(this);
 Learliest:
@@ -1132,11 +1132,11 @@ int
 CacheVC::fail_and_remove_head(intptr_t err)
 {
   ink_assert(!f.lookup);
-  // The client must not be called back under the stripe lock.
-  ink_assert(stripe->mutex->thread_holding != this_ethread());
-  stripe->fragments->remove(first_key, first_ref);
+  // The client must not be called back while the engine is locked.
+  ink_assert(!shard->fragments->is_locked_here());
+  shard->fragments->remove(first_key, first_ref);
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   _action.call_back(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-err));
   return free_CacheVC(this);
 }

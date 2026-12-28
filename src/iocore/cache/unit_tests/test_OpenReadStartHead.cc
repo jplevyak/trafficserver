@@ -534,7 +534,7 @@ private:
   {
     CacheVC *vc   = new_CacheVC(reader);
     vc->first_key = vc->key = vc->earliest_key = key;
-    vc->stripe                                 = _stripe;
+    vc->shard                                  = &_stripe->shard;
     vc->vio.op                                 = VIO::READ;
     vc->op_type                                = READ;
     vc->frag_type                              = CACHE_FRAG_TYPE_HTTP;
@@ -742,7 +742,7 @@ OpenReadStartHeadTest::add_cases()
       REQUIRE((*holder)->held());
 
       int64_t const contention = ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention);
-      _stripe->fragments->remove(*key, StripeEngine::ref_to(entry->dir));
+      _stripe->shard.fragments->remove(*key, StripeEngine::ref_to(entry->dir));
 
       // The try-lock failed, so it is to be retried.
       EXPECT(ts::Metrics::Counter::load(cache_rsb.stripe_lock_contention) == contention + 1);
@@ -1018,8 +1018,8 @@ OpenReadStartHeadTest::add_cases()
     wait_for(
       [=] {
         StripeSM     *stripe = caches[CACHE_FRAG_TYPE_HTTP]->key_to_stripe(&key->hash, key->hostname);
-        OpenDir::Lock lock{stripe->open_dir, key->hash};
-        return stripe->open_read(&key->hash) == nullptr;
+        OpenDir::Lock lock{stripe->shard.open_dir, key->hash};
+        return stripe->shard.open_read(key->hash) == nullptr;
       },
       "the writer to leave the open directory");
     then([=, this] {
@@ -1583,7 +1583,7 @@ OpenReadStartHeadTest::add_cases()
         _stripe->ram_cache = ram_cache;
       }
       if (c.has_writer) {
-        ++_stripe->open_dir.occupancy[OpenDir::index_of(key->hash)];
+        ++_stripe->shard.open_dir.occupancy[OpenDir::index_of(key->hash)];
       }
 
       StripeLockHolder holder(_stripe->mutex.get());
@@ -1612,7 +1612,7 @@ OpenReadStartHeadTest::add_cases()
         put();
       }
       if (c.has_writer) {
-        --_stripe->open_dir.occupancy[OpenDir::index_of(key->hash)];
+        --_stripe->shard.open_dir.occupancy[OpenDir::index_of(key->hash)];
       }
     });
     wait_for([=] { return (*reader)->calls > 0; }, "the read to end");

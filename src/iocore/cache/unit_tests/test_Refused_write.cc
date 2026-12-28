@@ -118,8 +118,8 @@ public:
   int
   n_writers() const
   {
-    OpenDir::Lock       lock{this->stripe()->open_dir, key.hash};
-    OpenDirEntry const *od = this->stripe()->open_read(&key.hash);
+    OpenDir::Lock       lock{this->stripe()->shard.open_dir, key.hash};
+    OpenDirEntry const *od = this->stripe()->shard.open_read(key.hash);
     return od ? od->num_writers : 0;
   }
 
@@ -252,7 +252,7 @@ public:
     write.object_size = SIZE;
     write.has_readers = has_readers;
     write.writer      = this;
-    stripe->fragments->store(write);
+    stripe->shard.fragments->store(write);
     return write.status;
   }
 
@@ -352,7 +352,7 @@ private:
       CHECK(n_waiting <= MAX_WAITING);
       CHECK(_fragments.count(StoreStatus::FAILED) == 1);
       CHECK(stripe->get_bytes_pending_aggregation() <= AGG_SIZE);
-      CHECK(stripe->fragments->is_behind());
+      CHECK(stripe->shard.fragments->is_behind());
       // Someone waits for this one.
       CHECK(_fragments.store(stripe, true) == StoreStatus::WAITING);
       cache_config_agg_write_backlog = limit;

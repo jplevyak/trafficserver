@@ -41,8 +41,8 @@ namespace
 void
 init_writer(FakeVC &vc, StripeSM *stripe)
 {
-  vc.mutex  = stripe->mutex;
-  vc.stripe = stripe;
+  vc.mutex = stripe->mutex;
+  vc.shard = &stripe->shard;
   rand_CacheKey(&vc.key);
   vc.set_test_data("yay", 4);
   vc.set_write_len(4);
@@ -109,8 +109,8 @@ public:
     for (std::size_t i = 0; i < writers.size(); ++i) {
       refs[i]             = StripeEngine::ref_to(writes[i]->dir);
       CacheKey const &key = *registered_key(writers[i]);
-      REQUIRE(stripe->fragments->publish(key, {
-                                                {key, refs[i]}
+      REQUIRE(stripe->shard.fragments->publish(key, {
+                                                      {key, refs[i]}
       }) == PublishStatus::DONE);
     }
 
@@ -132,8 +132,8 @@ public:
           vol_used_before - static_cast<int64_t>(writers.size()));
     for (std::size_t i = 0; i < writers.size(); ++i) {
       CacheKey const &key = *registered_key(writers[i]);
-      CHECK(stripe->fragments->publish(key, {
-                                              {key, {}, refs[i], true}
+      CHECK(stripe->shard.fragments->publish(key, {
+                                                    {key, {}, refs[i], true}
       }) == PublishStatus::REFUSED);
     }
 

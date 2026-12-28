@@ -360,4 +360,7 @@ public:
 
   /// End the hold that finding an EARLIEST fragment gave. This can be done later.
   virtual void release(FragmentRef ref) = 0;
+
+  /// Whether this thread has a lock of the engine. If so then no user of the cache can be called, who could wait for another.
+  virtual bool is_locked_here() const = 0;
 };

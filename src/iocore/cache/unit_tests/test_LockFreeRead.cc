@@ -51,7 +51,7 @@ struct TestStripe {
       rsb->direntries_used     = ts::Metrics::Gauge::createPtr("unit_test.direntries.used");
       rsb->directory_collision = ts::Metrics::Counter::createPtr("unit_test.directory_collision");
     }
-    sm.cache_vol = &vol;
+    sm.set_cache_vol(&vol);
     sm.clear_dir();
     // Makes the entries from entry() valid, and those from stale_entry() not.
     sm.directory.header->agg_pos = sm.directory.header->write_pos += 8 * CACHE_BLOCK_SIZE;
@@ -99,12 +99,12 @@ key_for(TestStripe const &stripe, uint32_t bucket, uint32_t tag, uint32_t writer
 Presence
 look_up(StripeSM const &stripe, CacheKey const &key, Dir *found)
 {
-  uint64_t const writers = stripe.open_dir.writers_of(key);
+  uint64_t const writers = stripe.shard.open_dir.writers_of(key);
   if (OpenDir::is_any(writers)) {
     return Presence::UNKNOWN;
   }
   Presence const presence = stripe.find_entry(&key, found);
-  return presence == Presence::ABSENT && stripe.open_dir.writers_of(key) != writers ? Presence::UNKNOWN : presence;
+  return presence == Presence::ABSENT && stripe.shard.open_dir.writers_of(key) != writers ? Presence::UNKNOWN : presence;
 }
 
 bool
@@ -120,7 +120,7 @@ class Writer
 public:
   Writer(StripeSM &stripe, CacheKey const &key) : _stripe(stripe)
   {
-    _vc.stripe    = &stripe;
+    _vc.shard     = &stripe.shard;
     _vc.mutex     = stripe.mutex;
     _vc.first_key = key;
   }
@@ -128,14 +128,14 @@ public:
   void
   open()
   {
-    OpenDir::Lock lock{_stripe.open_dir, _vc.first_key};
-    ink_release_assert(_stripe.open_dir.open_write(&_vc, true, 10));
+    OpenDir::Lock lock{_stripe.shard.open_dir, _vc.first_key};
+    ink_release_assert(_stripe.shard.open_dir.open_write(&_vc, true, 10));
   }
 
   void
   close()
   {
-    _stripe.close_write(&_vc);
+    _stripe.shard.close_write(&_vc);
   }
 
 private:
@@ -208,12 +208,12 @@ TEST_CASE("A key with nothing stored or being written is absent")
 
   SECTION("unless it was written since the reader looked for writers, though that writer has left")
   {
-    uint64_t const before = sm.open_dir.writers_of(key);
+    uint64_t const before = sm.shard.open_dir.writers_of(key);
     Writer         writer{sm, key};
     writer.open();
     writer.close();
-    CHECK(!OpenDir::is_any(sm.open_dir.writers_of(key)));
-    CHECK(sm.open_dir.writers_of(key) != before);
+    CHECK(!OpenDir::is_any(sm.shard.open_dir.writers_of(key)));
+    CHECK(sm.shard.open_dir.writers_of(key) != before);
     CHECK(is_absent(sm, key));
   }
 
@@ -265,7 +265,7 @@ TEST_CASE("A writer replaces the head that it read, whatever has become of that"
   TestStripe        stripe;
   StripeSM         &sm        = stripe.sm;
   Directory        &dir       = sm.directory;
-  FragmentEngine   &fragments = *sm.fragments;
+  FragmentEngine   &fragments = *sm.shard.fragments;
   CacheKey const    key       = key_for(stripe, 3, 0x123, 7);
   CacheKey const    body      = key_for(stripe, 4, 0x124, 7);
   Dir const         old_entry{stripe.entry(1)}, moved_entry{stripe.entry(2)}, new_entry{stripe.entry(3)};

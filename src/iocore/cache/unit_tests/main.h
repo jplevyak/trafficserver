@@ -313,5 +313,17 @@ private:
 };
 
 // Does the test use stored cache files, or initialize new files?
+/// The stripe where the object of @a vc is.
+inline StripeSM *
+stripe_of(CacheVC const &vc)
+{
+  for (int i = 0; i < gnstripes; ++i) {
+    if (&gstripes[i]->shard == vc.shard) {
+      return gstripes[i];
+    }
+  }
+  return nullptr;
+}
+
 extern int  cache_vols;
 extern bool reuse_existing_cache;

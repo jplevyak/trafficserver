@@ -23,10 +23,14 @@
 
 #include "main.h"
 #include "stripe_lock_holder.h"
+#include "test_doubles.h"
 #include "test_objects.h"
+#include "../CacheShard.h"
 #include "../FragmentEngine.h"
 #include "../P_CacheDoc.h"
 #include "../StripeSM.h"
+
+#include "tscore/InkErrno.h"
 
 #include <algorithm>
 #include <cstring>
@@ -173,6 +177,12 @@ public:
   bool
   is_behind() const override
   {
+    return is_overloaded;
+  }
+
+  bool
+  is_locked_here() const override
+  {
     return false;
   }
 
@@ -274,6 +284,7 @@ public:
   std::vector<CacheKey> publishes;              ///< The keys that something was published by, in order.
   int                   failing_store  = 0;     ///< Which store fails, counted from 1.
   bool                  is_keeping_all = false; ///< Whether what is removed is still found.
+  bool                  is_overloaded  = false; ///< Whether it is to say that it is behind.
   int                   replaced       = 0;
   int                   writer_reads   = 0; ///< That are not for a client.
   int                   held           = 0;
@@ -509,7 +520,7 @@ public:
   cache_init_success_callback(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */) override
   {
     for (int i = 0; i < gnstripes; ++i) {
-      gstripes[i]->fragments = &_engine;
+      gstripes[i]->shard.fragments = &_engine;
     }
     // Only the engine of the stripes needs their locks.
     _then([this] {
@@ -568,7 +579,7 @@ public:
 
     _then([] {
       for (int i = 0; i < gnstripes; ++i) {
-        gstripes[i]->fragments = &gstripes[i]->stripe_engine;
+        gstripes[i]->shard.fragments = &gstripes[i]->stripe_engine;
       }
       return true;
     });
@@ -706,7 +717,7 @@ private:
       _then([=, this] {
         CHECK(_remover->last_event == event);
         CHECK(!_engine.published(_html.key.hash));
-        CHECK(!_html.stripe()->open_dir.may_be_open(_html.key.hash));
+        CHECK(!_html.stripe()->shard.open_dir.may_be_open(_html.key.hash));
         return true;
       });
     }
@@ -728,7 +739,7 @@ private:
     _then([this] {
       CHECK(_remover->last_event == CACHE_EVENT_REMOVE);
       CHECK(!_engine.published(_small.key.hash));
-      CHECK(!_small.stripe()->open_dir.may_be_open(_small.key.hash));
+      CHECK(!_small.stripe()->shard.open_dir.may_be_open(_small.key.hash));
       return true;
     });
     // What comes after this uses it.
@@ -1019,4 +1030,112 @@ TEST_CASE("Objects are written to and read from any fragment engine", "[cache][r
   init_cache(256 * 1024 * 1024);
   this_ethread()->schedule_imm(new Script);
   this_thread()->execute();
+}
+
+namespace
+{
+constexpr bool IS_BEHIND  = true;
+constexpr bool KEEPS_UP   = false;
+constexpr bool HAS_WRITER = true;
+constexpr bool IS_UNUSED  = false;
+constexpr int  ACCEPTED   = 0;
+
+enum class Opens {
+  ALONE, ///< It is to be the only writer.
+  WITH_OTHERS,
+  FOR_UPDATE,
+  FOR_REMOVAL,
+};
+
+struct OpenCase {
+  char const *description; ///< What the case exercises.
+  Opens       how;
+  bool        is_behind;  ///< Whether the engine has too much to store already.
+  bool        has_writer; ///< Whether the object has another.
+  int         result;     ///< What the writer is told.
+};
+
+constexpr OpenCase OPEN_CASES[] = {
+  {"new object",                         Opens::ALONE,       KEEPS_UP,  IS_UNUSED,  ACCEPTED         },
+  {"object that is being written",       Opens::ALONE,       KEEPS_UP,  HAS_WRITER, ECACHE_DOC_BUSY  },
+  {"another alternate at the same time", Opens::WITH_OTHERS, KEEPS_UP,  HAS_WRITER, ACCEPTED         },
+  {"engine that is behind",              Opens::ALONE,       IS_BEHIND, IS_UNUSED,  ECACHE_WRITE_FAIL},
+  {"update of the headers",              Opens::FOR_UPDATE,  IS_BEHIND, IS_UNUSED,  ACCEPTED         },
+  {"removal, which stores nothing",      Opens::FOR_REMOVAL, IS_BEHIND, IS_UNUSED,  ACCEPTED         },
+};
+} // end anonymous namespace
+
+TEST_CASE("Objects are opened for writing where there is no stripe", "[cache][write]")
+{
+  constexpr int   VOLUME = 5;
+  constexpr char  PATH[] = "/not/a/disk";
+  OpenCase const &test   = GENERATE_REF(from_range(OPEN_CASES));
+  CAPTURE(test.description);
+
+  CacheVol vol;
+  vol.vol_number = VOLUME;
+  for (CacheStatsBlock *rsb : {&cache_rsb, &vol.vol_rsb}) {
+    rsb->write_backlog_failure = ts::Metrics::Counter::createPtr("unit_test.shard.write_backlog_failure");
+  }
+  MemoryEngine engine;
+  engine.is_overloaded = test.is_behind;
+  CacheShard shard{PATH, -1};
+  shard.fragments = &engine;
+  shard.cache_vol = &vol;
+
+  // The rest of it needs a cache, so these are only opened and closed.
+  CacheKey key;
+  rand_CacheKey(&key);
+  FakeVC other, vc;
+  for (FakeVC *writer : {&other, &vc}) {
+    writer->mutex     = new_ProxyMutex();
+    writer->shard     = &shard;
+    writer->first_key = key;
+  }
+  SCOPED_MUTEX_LOCK(other_lock, other.mutex, this_ethread());
+  SCOPED_MUTEX_LOCK(lock, vc.mutex, this_ethread());
+  vc.f.update = test.how == Opens::FOR_UPDATE;
+  vc.f.remove = test.how == Opens::FOR_REMOVAL;
+  if (test.has_writer) {
+    REQUIRE(shard.open_write_lock(&other, true, 2) == ACCEPTED);
+  }
+
+  CHECK(shard.open_write_lock(&vc, test.how == Opens::WITH_OTHERS, 2) == test.result);
+  CHECK((vc.od != nullptr) == (test.result == ACCEPTED));
+  CHECK(vc.get_volume_number() == VOLUME);
+  CHECK(vc.get_disk_path() == std::string_view{PATH});
+
+  for (FakeVC *writer : {&other, &vc}) {
+    if (writer->od) {
+      shard.close_write(writer);
+    }
+  }
+  CHECK(!shard.open_dir.may_be_open(vc.first_key));
+}
+
+TEST_CASE("A scan goes to each part of a volume once", "[cache][scan]")
+{
+  constexpr int                          N_STRIPES = 3;
+  CacheDisk                              disk;
+  std::vector<std::unique_ptr<StripeSM>> stripes;
+  CacheHostRecord                        record;
+  CHECK(record.next_shard(nullptr) == nullptr);
+
+  init_disk(disk);
+  record.stripes = static_cast<StripeSM **>(ats_malloc(N_STRIPES * sizeof(StripeSM *)));
+  for (int i = 0; i < N_STRIPES; ++i) {
+    stripes.push_back(std::make_unique<StripeSM>(&disk, 12800, 0));
+    record.stripes[record.num_vols++] = stripes.back().get();
+  }
+
+  CacheShard *shard = nullptr;
+  for (auto const &stripe : stripes) {
+    shard = record.next_shard(shard);
+    CHECK(shard == &stripe->shard);
+  }
+  CHECK(record.next_shard(shard) == nullptr);
+
+  // The volumes can have changed since the last one.
+  CacheShard const gone{nullptr, -1};
+  CHECK(record.next_shard(&gone) == nullptr);
 }

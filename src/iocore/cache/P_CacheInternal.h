@@ -29,6 +29,7 @@
 #include "tsutil/Metrics.h"
 
 #include "CacheVC.h"
+#include "StripeSM.h"
 
 struct EvacuationBlock;
 
@@ -100,20 +101,14 @@ public:
 
 #define VC_LOCK_RETRY_EVENT()                                                                                         \
   do {                                                                                                                \
-    ts::Metrics::Counter::increment(cache_rsb.stripe_lock_contention);                                                \
-    if (stripe && stripe->cache_vol) {                                                                                \
-      ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.stripe_lock_contention);                             \
-    }                                                                                                                 \
+    count_stripe_lock_contention(shard->cache_vol);                                                                   \
     trigger = mutex->thread_holding->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay), event); \
     return EVENT_CONT;                                                                                                \
   } while (0)
 
 #define VC_SCHED_LOCK_RETRY()                                                                                  \
   do {                                                                                                         \
-    ts::Metrics::Counter::increment(cache_rsb.stripe_lock_contention);                                         \
-    if (stripe && stripe->cache_vol) {                                                                         \
-      ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.stripe_lock_contention);                      \
-    }                                                                                                          \
+    count_stripe_lock_contention(shard->cache_vol);                                                            \
     trigger = mutex->thread_holding->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay)); \
     return EVENT_CONT;                                                                                         \
   } while (0)
@@ -194,13 +189,13 @@ extern int cache_config_read_while_writer_max_retries;
     ink_assert(!handler.is<&CacheVC::dead>()); \
   } while (0)
 
-/// Counts a try for the lock of @a stripe that another thread's hold defeated.
+/// Counts a try for the lock of a stripe of @a vol that another thread's hold defeated.
 inline void
-count_stripe_lock_contention(StripeSM const *stripe)
+count_stripe_lock_contention(CacheVol const *vol)
 {
   ts::Metrics::Counter::increment(cache_rsb.stripe_lock_contention);
-  if (stripe->cache_vol) {
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.stripe_lock_contention);
+  if (vol) {
+    ts::Metrics::Counter::increment(vol->vol_rsb.stripe_lock_contention);
   }
 }
 
@@ -245,15 +240,15 @@ free_CacheVC(CacheVC *cont)
 {
   static DbgCtl dbg_ctl{"cache_free"};
   Dbg(dbg_ctl, "free %p", cont);
-  ProxyMutex *mutex  = cont->mutex.get();
-  StripeSM   *stripe = cont->stripe;
+  ProxyMutex *mutex = cont->mutex.get();
+  CacheShard *shard = cont->shard;
 
-  if (stripe) {
+  if (shard) {
     ts::Metrics::Gauge::decrement(cache_rsb.status[cont->op_type].active);
-    ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.status[cont->op_type].active);
+    ts::Metrics::Gauge::decrement(shard->cache_vol->vol_rsb.status[cont->op_type].active);
     if (cont->closed > 0) {
       ts::Metrics::Counter::increment(cache_rsb.status[cont->op_type].success);
-      ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[cont->op_type].success);
+      ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[cont->op_type].success);
     } // else abort,cancel
   }
   ink_assert(mutex->thread_holding == this_ethread());
@@ -301,11 +296,8 @@ free_CacheVC(CacheVC *cont)
 inline int
 CacheVC::calluser(int event)
 {
-  if (stripe) {
-    Mutex_release_unadopted(stripe->mutex.get(), this_ethread());
-  }
   recursive++;
-  ink_assert(!stripe || this_ethread() != stripe->mutex->thread_holding);
+  ink_assert(!shard || !shard->fragments->is_locked_here());
   vio.cont->handleEvent(event, &vio);
   recursive--;
   if (closed) {
@@ -318,11 +310,8 @@ CacheVC::calluser(int event)
 inline int
 CacheVC::callcont(int event)
 {
-  if (stripe) {
-    Mutex_release_unadopted(stripe->mutex.get(), this_ethread());
-  }
   recursive++;
-  ink_assert(!stripe || this_ethread() != stripe->mutex->thread_holding);
+  ink_assert(!shard || !shard->fragments->is_locked_here());
   _action.continuation->handleEvent(event, this);
   recursive--;
   if (closed) {
@@ -375,7 +364,7 @@ CacheVC::writer_done()
 {
   OpenDirEntry *cod = od;
   if (!cod) {
-    cod = stripe->open_read(&first_key);
+    cod = shard->open_read(first_key);
   }
   CacheVC *w = (cod) ? cod->writers.head : nullptr;
   // If the write vc started after the reader, then its not the
@@ -496,7 +485,9 @@ struct Cache : public CacheStore {
 
   int open_done();
 
-  StripeSM *key_to_stripe(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec = nullptr) const;
+  /// Where the object of @a key is.
+  CacheShard *key_to_shard(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec = nullptr) const;
+  StripeSM   *key_to_stripe(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec = nullptr) const;
 
   Cache() {}
 };

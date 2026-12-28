@@ -117,6 +117,7 @@ StripeSM::StripeSM(CacheDisk *disk, off_t blocks, off_t dir_skip, int avg_obj_si
     disk{disk},
     _preserved_dirs{len}
 {
+  shard.fragments = &stripe_engine;
   SET_HANDLER(&StripeSM::aggWrite);
 }
 
@@ -1295,46 +1296,6 @@ StripeSM::shutdown(EThread *shutdown_thread)
   B            = pwrite(this->fd, this->directory.raw_dir, dirlen, start);
   ink_assert(B == dirlen);
   Dbg(dbg_ctl_cache_dir_sync, "done syncing dir for vol %s", this->hash_text.get());
-}
-
-// Returns 0 on success or a positive error code on failure
-int
-StripeSM::open_write(CacheVC *cont, int allow_if_writers, int max_writers)
-{
-  StripeSM *stripe    = this;
-  bool      agg_error = false;
-  if (!cont->f.remove) {
-    agg_error = (!cont->f.update && fragments->is_behind());
-#ifdef CACHE_AGG_FAIL_RATE
-    agg_error = agg_error || ((uint32_t)this_ethread()->generator.random() < (uint32_t)(UINT_MAX * CACHE_AGG_FAIL_RATE));
-#endif
-  }
-
-  if (agg_error) {
-    ts::Metrics::Counter::increment(cache_rsb.write_backlog_failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.write_backlog_failure);
-
-    return ECACHE_WRITE_FAIL;
-  }
-
-  if (open_dir.open_write(cont, allow_if_writers, max_writers)) {
-    return 0;
-  }
-  return ECACHE_DOC_BUSY;
-}
-
-int
-StripeSM::open_write_lock(CacheVC *cont, int allow_if_writers, int max_writers)
-{
-  OpenDir::Lock lock{open_dir, cont->first_key};
-  return open_write(cont, allow_if_writers, max_writers);
-}
-
-int
-StripeSM::close_write(CacheVC *cont)
-{
-  OpenDir::Lock lock{open_dir, cont->first_key};
-  return open_dir.close_write(cont);
 }
 
 void

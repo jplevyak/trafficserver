@@ -86,7 +86,7 @@ std::array<AddWriterBranchTest, 32> add_writer_branch_test_cases = {
 static std::FILE *
 init_stripe_for_writing(StripeSM &stripe, StripeHeaderFooter &header, CacheVol &cache_vol)
 {
-  stripe.cache_vol                             = &cache_vol;
+  stripe.set_cache_vol(&cache_vol);
   cache_rsb.write_bytes                        = ts::Metrics::Counter::createPtr("unit_test.write.bytes");
   stripe.cache_vol->vol_rsb.write_bytes        = ts::Metrics::Counter::createPtr("unit_test.write.bytes");
   cache_rsb.gc_frags_evacuated                 = ts::Metrics::Counter::createPtr("unit_test.gc.frags.evacuated");

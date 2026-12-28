@@ -60,7 +60,8 @@ dir_at_stripe_start()
 }
 
 struct ReadingVC : public FakeVC {
-  Dir dir; ///< Where @c buf is said to have been read from.
+  StripeSM *stripe = nullptr;
+  Dir       dir; ///< Where @c buf is said to have been read from.
 };
 
 void
@@ -68,6 +69,7 @@ init_vc_for_reading(ReadingVC &vc, StripeSM &stripe, Dir const &dir)
 {
   vc.mutex  = new_ProxyMutex();
   vc.stripe = &stripe;
+  vc.shard  = &stripe.shard;
   vc.dir    = dir;
   vc.buf    = new_IOBufferData(iobuffer_size_to_index(BUFFER_SIZE, MAX_BUFFER_SIZE_INDEX), MEMALIGNED);
   std::memset(vc.buf->data(), 0, BUFFER_SIZE);

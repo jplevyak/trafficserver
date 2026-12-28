@@ -37,6 +37,7 @@
 #define CACHE_MEM_FREE_TIMEOUT HRTIME_SECONDS(1)
 
 class StripeSM;
+struct CacheShard;
 struct CacheVol;
 
 struct CacheHostResult;
@@ -48,6 +49,9 @@ struct CacheHostRecord {
 
   void UpdateMatch(CacheHostResult *r);
   void Print() const;
+
+  /// Go through where the objects are. Get the one after @a last, or the first if that is @c nullptr, and @c nullptr at the end.
+  CacheShard *next_shard(CacheShard const *last) const;
 
   ~CacheHostRecord()
   {

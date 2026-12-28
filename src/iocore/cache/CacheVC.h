@@ -30,8 +30,8 @@
 #include "iocore/eventsystem/IOBuffer.h"
 #include "iocore/eventsystem/VIO.h"
 #include "iocore/cache/Cache.h"
-#include "Stripe.h"
-#include "StripeSM.h"
+#include "CacheShard.h"
+#include "P_CacheVol.h"
 #include "tscore/ink_hrtime.h"
 #include "tscore/List.h"
 #include "tscore/Ptr.h"
@@ -98,8 +98,8 @@ struct CacheVC : public CacheVConnection {
   int
   get_volume_number() const override
   {
-    if (stripe && stripe->cache_vol) {
-      return stripe->cache_vol->vol_number;
+    if (shard && shard->cache_vol) {
+      return shard->cache_vol->vol_number;
     }
 
     return -1;
@@ -108,11 +108,7 @@ struct CacheVC : public CacheVConnection {
   const char *
   get_disk_path() const override
   {
-    if (stripe && stripe->disk) {
-      return stripe->disk->path;
-    }
-
-    return nullptr;
+    return shard ? shard->disk_path : nullptr;
   }
 
   bool
@@ -278,7 +274,7 @@ struct CacheVC : public CacheVConnection {
   CacheReadPolicy      *policy       = nullptr; // how to read, or nullptr to take the first alternate
   int                   header_len   = 0;       // for prepare_write
   uint32_t              write_len    = 0;       // for prepare_write
-  StripeSM             *stripe       = nullptr;
+  CacheShard           *shard        = nullptr; ///< Where the object is.
   Event                *trigger      = nullptr;
   ContinuationHandler   save_handler;
   uint32_t              pin_in_cache = 0;
@@ -330,7 +326,7 @@ struct CacheVC : public CacheVConnection {
       unsigned int is_earliest_held        : 1; // earliest_ref is held
     } f;
   };
-  std::unique_ptr<FragmentScan> scan;           ///< Of @c stripe, for a scan.
+  std::unique_ptr<FragmentScan> scan;           ///< Of @c shard, for a scan.
   std::optional<FragmentWrite>  fragment_write; ///< Only a writer has one, as a read that hits is too short to set it up.
   // end region C
 };

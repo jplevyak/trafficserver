@@ -223,10 +223,11 @@ public:
   {
     CacheKey   key            = {};
     const Dir *last_collision = nullptr;
-    SCOPED_MUTEX_LOCK(lock, vc->stripe->mutex, this->mutex->thread_holding);
+    StripeSM  *stripe         = stripe_of(*vc);
+    SCOPED_MUTEX_LOCK(lock, stripe->mutex, this->mutex->thread_holding);
     key = vc->vector.data[1].object_key();
-    REQUIRE(vc->stripe->directory.probe(&key, vc->stripe, &dir, &last_collision) != 0);
-    REQUIRE(vc->stripe->directory.remove(&key, vc->stripe, &dir));
+    REQUIRE(stripe->directory.probe(&key, stripe, &dir, &last_collision) != 0);
+    REQUIRE(stripe->directory.remove(&key, stripe, &dir));
   }
 };
 

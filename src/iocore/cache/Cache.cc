@@ -294,11 +294,11 @@ Cache::open(bool clear, bool /* fix ATS_UNUSED */)
         if (cp->disk_stripes[i] && !DISK_BAD(cp->disk_stripes[i]->disk)) {
           DiskStripeBlockQueue *q = cp->disk_stripes[i]->dpb_queue.head;
           for (; q; q = q->link.next) {
-            blocks                         = q->b->len;
-            CacheDisk *d                   = cp->disk_stripes[i]->disk;
-            cp->stripes[vol_no]            = new StripeSM(d, blocks, q->b->offset, cp->avg_obj_size, cp->fragment_size);
-            cp->stripes[vol_no]->cache     = this;
-            cp->stripes[vol_no]->cache_vol = cp;
+            blocks                     = q->b->len;
+            CacheDisk *d               = cp->disk_stripes[i]->disk;
+            cp->stripes[vol_no]        = new StripeSM(d, blocks, q->b->offset, cp->avg_obj_size, cp->fragment_size);
+            cp->stripes[vol_no]->cache = this;
+            cp->stripes[vol_no]->set_cache_vol(cp);
 
             bool vol_clear = clear || d->cleared || q->new_block;
             cp->stripes[vol_no]->init(vol_clear);
@@ -325,30 +325,30 @@ Cache::close()
 
 /// Tell the client that there is nothing to read, when no CacheVC was needed to find that out.
 static Action *
-fail_open_read(Continuation *cont, StripeSM *stripe)
+fail_open_read(Continuation *cont, CacheShard *shard)
 {
   ts::Metrics::Counter::increment(cache_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[static_cast<int>(CacheOpType::Read)].failure);
   cont->handleEvent(CACHE_EVENT_OPEN_READ_FAILED, reinterpret_cast<void *>(-ECACHE_NO_DOC));
   return ACTION_RESULT_DONE;
 }
 
 /** Make the CacheVC for a read, and count it as active.
 
-    This takes long enough that it is worth doing before taking the stripe lock.
+    This takes long enough that it is worth doing before anything is locked.
  */
 static CacheVC *
-new_read_vc(Continuation *cont, const CacheKey *key, CacheFragType type, StripeSM *stripe)
+new_read_vc(Continuation *cont, const CacheKey *key, CacheFragType type, CacheShard *shard)
 {
   CacheVC *c = new_CacheVC(cont);
   SET_CONTINUATION_HANDLER(c, &CacheVC::openReadStartHead);
   c->vio.op    = VIO::READ;
   c->op_type   = static_cast<int>(CacheOpType::Read);
   c->first_key = c->key = c->earliest_key = *key;
-  c->stripe                               = stripe;
+  c->shard                                = shard;
   c->frag_type                            = type;
   ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
+  ts::Metrics::Gauge::increment(shard->cache_vol->vol_rsb.status[c->op_type].active);
   return c;
 }
 
@@ -399,17 +399,17 @@ Cache::lookup(Continuation *cont, const CacheKey *key, CacheFragType type, std::
     return ACTION_RESULT_DONE;
   }
 
-  StripeSM *stripe = key_to_stripe(key, hostname);
-  CacheVC  *c      = new_CacheVC(cont);
+  CacheShard *shard = key_to_shard(key, hostname);
+  CacheVC    *c     = new_CacheVC(cont);
   SET_CONTINUATION_HANDLER(c, &CacheVC::openReadStartHead);
   c->vio.op  = VIO::READ;
   c->op_type = static_cast<int>(CacheOpType::Lookup);
   ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
+  ts::Metrics::Gauge::increment(shard->cache_vol->vol_rsb.status[c->op_type].active);
   c->first_key = c->key = *key;
   c->frag_type          = type;
   c->f.lookup           = 1;
-  c->stripe             = stripe;
+  c->shard              = shard;
 
   if (c->handleEvent(EVENT_INTERVAL, nullptr) == EVENT_CONT) {
     return &c->_action;
@@ -427,16 +427,16 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheFragType type, st
   }
   ink_assert(caches[type] == this);
 
-  StripeSM *stripe = key_to_stripe(key, hostname);
+  CacheShard *shard = key_to_shard(key, hostname);
   // An object that is absent needs no CacheVC.
   FragmentRead fragment_read;
   fragment_read.key      = *key;
-  uint64_t const writers = stripe->open_dir.writers_of(*key);
-  if (!OpenDir::is_any(writers) && stripe->fragments->try_read(fragment_read) && fragment_read.status == FragmentStatus::ABSENT &&
-      stripe->open_dir.writers_of(*key) == writers) {
-    return fail_open_read(cont, stripe);
+  uint64_t const writers = shard->open_dir.writers_of(*key);
+  if (!OpenDir::is_any(writers) && shard->fragments->try_read(fragment_read) && fragment_read.status == FragmentStatus::ABSENT &&
+      shard->open_dir.writers_of(*key) == writers) {
+    return fail_open_read(cont, shard);
   }
-  CacheVC *c       = new_read_vc(cont, key, type, stripe);
+  CacheVC *c       = new_read_vc(cont, key, type, shard);
   c->fragment_read = std::move(fragment_read);
   c->writers_seen  = writers;
   return c->handleEvent(EVENT_INTERVAL, nullptr) == EVENT_DONE ? ACTION_RESULT_DONE : &c->_action;
@@ -457,12 +457,12 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheFragType frag_ty
   intptr_t res = 0;
   CacheVC *c   = new_CacheVC(cont);
   SCOPED_MUTEX_LOCK(lock, c->mutex, this_ethread());
-  c->vio.op        = VIO::WRITE;
-  c->op_type       = static_cast<int>(CacheOpType::Write);
-  c->stripe        = key_to_stripe(key, hostname);
-  StripeSM *stripe = c->stripe;
+  c->vio.op         = VIO::WRITE;
+  c->op_type        = static_cast<int>(CacheOpType::Write);
+  c->shard          = key_to_shard(key, hostname);
+  CacheShard *shard = c->shard;
   ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
+  ts::Metrics::Gauge::increment(shard->cache_vol->vol_rsb.status[c->op_type].active);
   c->first_key = c->key = *key;
   c->frag_type          = frag_type;
   /*
@@ -482,10 +482,10 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheFragType frag_ty
   // coverity[Y2K38_SAFETY:FALSE]
   c->pin_in_cache = static_cast<uint32_t>(apin_in_cache);
 
-  if ((res = c->stripe->open_write_lock(c, false, 1)) > 0) {
+  if ((res = c->shard->open_write_lock(c, false, 1)) > 0) {
     // document currently being written, abort
     ts::Metrics::Counter::increment(cache_rsb.status[c->op_type].failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[c->op_type].failure);
+    ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[c->op_type].failure);
     cont->handleEvent(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-res));
     free_CacheVC(c);
     return ACTION_RESULT_DONE;
@@ -521,17 +521,17 @@ Cache::remove(Continuation *cont, const CacheKey *key, CacheFragType type, std::
 
   CACHE_TRY_LOCK(lock, cont->mutex, this_ethread());
   ink_assert(lock.is_locked());
-  StripeSM *stripe = key_to_stripe(key, hostname);
-  mutex            = cont->mutex;
+  CacheShard *shard = key_to_shard(key, hostname);
+  mutex             = cont->mutex;
 
   CacheVC *c   = new_CacheVC(cont);
   c->vio.op    = VIO::NONE;
   c->frag_type = type;
   c->op_type   = static_cast<int>(CacheOpType::Remove);
   ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
+  ts::Metrics::Gauge::increment(shard->cache_vol->vol_rsb.status[c->op_type].active);
   c->first_key = c->key = *key;
-  c->stripe             = stripe;
+  c->shard              = shard;
   c->f.remove           = 1;
 
   SET_CONTINUATION_HANDLER(c, &CacheVC::removeEvent);
@@ -553,7 +553,7 @@ Cache::scan(Continuation *cont, std::string_view hostname, int KB_per_second)
   }
 
   CacheVC *c = new_CacheVC(cont);
-  c->stripe  = nullptr;
+  c->shard   = nullptr;
   /* do we need to make a copy */
   c->hostname        = hostname;
   c->op_type         = static_cast<int>(CacheOpType::Scan);
@@ -576,16 +576,16 @@ Cache::open_read(Continuation *cont, const CacheKey *key, CacheReadPolicy *polic
   }
   ink_assert(caches[type] == this);
 
-  StripeSM *stripe = key_to_stripe(key, hostname, volume_host_rec);
+  CacheShard *shard = key_to_shard(key, hostname, volume_host_rec);
   // An object that is absent needs no CacheVC.
   FragmentRead fragment_read;
   fragment_read.key      = *key;
-  uint64_t const writers = stripe->open_dir.writers_of(*key);
-  if (!OpenDir::is_any(writers) && stripe->fragments->try_read(fragment_read) && fragment_read.status == FragmentStatus::ABSENT &&
-      stripe->open_dir.writers_of(*key) == writers) {
-    return fail_open_read(cont, stripe);
+  uint64_t const writers = shard->open_dir.writers_of(*key);
+  if (!OpenDir::is_any(writers) && shard->fragments->try_read(fragment_read) && fragment_read.status == FragmentStatus::ABSENT &&
+      shard->open_dir.writers_of(*key) == writers) {
+    return fail_open_read(cont, shard);
   }
-  CacheVC *c          = new_read_vc(cont, key, type, stripe);
+  CacheVC *c          = new_read_vc(cont, key, type, shard);
   c->fragment_read    = std::move(fragment_read);
   c->writers_seen     = writers;
   c->policy           = policy;
@@ -620,10 +620,10 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite c
   do {
     rand_CacheKey(&c->key);
   } while (DIR_MASK_TAG(c->key.slice32(2)) == DIR_MASK_TAG(c->first_key.slice32(2)));
-  c->earliest_key  = c->key;
-  c->frag_type     = type;
-  c->stripe        = key_to_stripe(key, hostname, volume_host_rec);
-  StripeSM *stripe = c->stripe;
+  c->earliest_key   = c->key;
+  c->frag_type      = type;
+  c->shard          = key_to_shard(key, hostname, volume_host_rec);
+  CacheShard *shard = c->shard;
 
   c->f.allow_multiple_writers = if_writers;
   if (write.mode == CacheAlternateWrite::Mode::UPDATE) {
@@ -666,13 +666,13 @@ Cache::open_write(Continuation *cont, const CacheKey *key, CacheAlternateWrite c
   }
 
   ts::Metrics::Gauge::increment(cache_rsb.status[c->op_type].active);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.status[c->op_type].active);
+  ts::Metrics::Gauge::increment(shard->cache_vol->vol_rsb.status[c->op_type].active);
   // coverity[Y2K38_SAFETY:FALSE]
   c->pin_in_cache = static_cast<uint32_t>(pin_in_cache);
 
   {
-    OpenDir::Lock lock{stripe->open_dir, c->first_key};
-    if ((err = stripe->open_write(c, if_writers, cache_config_http_max_alts > 1 ? cache_config_http_max_alts : 0)) > 0) {
+    OpenDir::Lock lock{shard->open_dir, c->first_key};
+    if ((err = shard->open_write(c, if_writers, cache_config_http_max_alts > 1 ? cache_config_http_max_alts : 0)) > 0) {
       goto Lfailure;
     }
     // If there are multiple writers, then this one cannot be an update.
@@ -701,7 +701,7 @@ Lmiss:
 
 Lfailure:
   ts::Metrics::Counter::increment(cache_rsb.status[c->op_type].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[c->op_type].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[c->op_type].failure);
   cont->handleEvent(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-err));
   free_CacheVC(c);
   return ACTION_RESULT_DONE;
@@ -709,6 +709,12 @@ Lfailure:
 
 // CacheVConnection
 CacheVConnection::CacheVConnection() : VConnection(nullptr) {}
+
+CacheShard *
+Cache::key_to_shard(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec) const
+{
+  return &this->key_to_stripe(key, hostname, volume_host_rec)->shard;
+}
 
 // if generic_host_rec.stripes == nullptr, what do we do???
 StripeSM *

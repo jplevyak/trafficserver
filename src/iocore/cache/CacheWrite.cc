@@ -72,7 +72,7 @@ CacheVC::updateVector(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
   cancel_trigger();
   {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     if (od->reading_vec || od->writing_vec) {
       VC_SCHED_LOCK_RETRY();
     }
@@ -189,16 +189,16 @@ CacheVC::openWriteRemoveHead(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED
   cancel_trigger();
   FragmentRef head;
   {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     head = od->first_ref;
   }
-  if (head && stripe->fragments->publish(first_key, {
-                                                      {first_key, {}, head}
+  if (head && shard->fragments->publish(first_key, {
+                                                     {first_key, {}, head}
   }) == PublishStatus::BUSY) {
     VC_SCHED_LOCK_RETRY();
   }
   {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     od->first_ref   = {};
     od->writing_vec = false;
   }
@@ -212,7 +212,7 @@ CacheVC::publish_head(bool needs_old)
   FragmentChange head{first_key, fragment_write->ref, {}, needs_old};
   FragmentChange body;
   {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     if (od->dont_update_directory) {
       return PublishStatus::REFUSED;
     }
@@ -223,10 +223,10 @@ CacheVC::publish_head(bool needs_old)
       body.ref = od->single_doc_ref;
     }
   }
-  FragmentEngine     *fragments = stripe->fragments;
+  FragmentEngine     *fragments = shard->fragments;
   PublishStatus const status    = body.ref ? fragments->publish(first_key, {head, body}) : fragments->publish(first_key, {head});
 
-  OpenDir::Lock lock{stripe->open_dir, first_key};
+  OpenDir::Lock lock{shard->open_dir, first_key};
   od->is_publishing = false;
   if (status == PublishStatus::DONE) {
     od->first_ref = od->current(fragment_write->ref);
@@ -333,9 +333,9 @@ CacheVC::write_prepared()
                                                       (vio.nbytes != INT64_MAX && (cache_config_max_doc_size < vio.nbytes))));
   if (max_doc_error) {
     ts::Metrics::Counter::increment(cache_rsb.write_backlog_failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.write_backlog_failure);
+    ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.write_backlog_failure);
     fragment_write->status = StoreStatus::FAILED;
-  } else if (!stripe->fragments->store(*fragment_write)) {
+  } else if (!shard->fragments->store(*fragment_write)) {
     PUSH_HANDLER(&CacheVC::handleWriteDone);
     return EVENT_CONT;
   }
@@ -369,7 +369,7 @@ CacheVC::finish_write()
   fragment_write->data.clear();
   if (fragment_write->status == StoreStatus::FAILED) {
     ts::Metrics::Counter::increment(cache_rsb.status[op_type].failure);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[op_type].failure);
+    ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[op_type].failure);
     io.aio_result = AIO_SOFT_FAILURE;
   }
 }
@@ -377,8 +377,8 @@ CacheVC::finish_write()
 bool
 CacheVC::add_body_fragment()
 {
-  if (stripe->fragments->publish(first_key, {
-                                              {key, fragment_write->ref}
+  if (shard->fragments->publish(first_key, {
+                                             {key, fragment_write->ref}
   }) == PublishStatus::BUSY) {
     return false;
   }
@@ -407,16 +407,16 @@ CacheVC::openWriteCloseDir(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED *
   cancel_trigger();
   // Before this leaves, as a reader that finds the start of the body after that takes the object to be complete.
   if (closed < 0 && fragment &&
-      stripe->fragments->publish(first_key, {
-                                              {earliest_key, {}, earliest_ref}
+      shard->fragments->publish(first_key, {
+                                             {earliest_key, {}, earliest_ref}
   }) == PublishStatus::BUSY) {
     SET_HANDLER(&CacheVC::openWriteCloseDir);
     ink_assert(!is_io_in_progress());
     VC_SCHED_LOCK_RETRY();
   }
-  ATS_PROBE6(cache_rww_writer_close, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), closed,
+  ATS_PROBE6(cache_rww_writer_close, shard->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), closed,
              static_cast<int>(f.readers), total_len);
-  stripe->close_write(this);
+  shard->close_write(this);
   if (dbg_ctl_cache_update.on()) {
     if (f.update && closed > 0) {
       if (!total_len && !f.allow_empty_doc && alternate_index != CACHE_ALT_REMOVED) {
@@ -441,11 +441,11 @@ CacheVC::openWriteCloseDir(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED *
     DDbg(dbg_ctl_cache_stats, "Fragment = %d", fragment);
 
     ts::Metrics::Counter::increment(cache_rsb.fragment_document_count[std::clamp(fragment, 0, 2)]);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.fragment_document_count[std::clamp(fragment, 0, 2)]);
+    ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.fragment_document_count[std::clamp(fragment, 0, 2)]);
   }
   if (f.close_complete) {
     recursive++;
-    ink_assert(!stripe || this_ethread() != stripe->mutex->thread_holding);
+    ink_assert(!shard || !shard->fragments->is_locked_here());
     vio.cont->handleEvent(VC_EVENT_WRITE_COMPLETE, reinterpret_cast<void *>(&vio));
     recursive--;
   }
@@ -466,7 +466,7 @@ CacheVC::openWriteCloseHeadDone(int event, Event *e)
     if (status == PublishStatus::BUSY) {
       VC_LOCK_RETRY_EVENT();
     }
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     if (status == PublishStatus::DONE && has_alternates(frag_type) && f.single_fragment) {
       // fragment is tied to the vector
       od->move_resident_alt = true;
@@ -477,7 +477,7 @@ CacheVC::openWriteCloseHeadDone(int event, Event *e)
     }
     od->writing_vec = false;
   } else {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     // Another writer of this object stores all of its alternates, so take out one whose body is not stored. A header-only
     // update can stay, as its body was there before.
     if (alternate_index >= 0 && (total_len || !f.update)) {
@@ -531,7 +531,7 @@ CacheVC::openWriteCloseDataDone(int event, Event *e)
     VC_LOCK_RETRY_EVENT();
   }
   if (length) {
-    write_len = std::min<int64_t>(length, stripe->fragments->sizes().max);
+    write_len = std::min<int64_t>(length, shard->fragments->sizes().max);
     return do_write();
   }
   f.data_done = 1;
@@ -562,7 +562,7 @@ CacheVC::openWriteClose(int event, Event *e)
         return openWriteCloseDir(event, e);
       }
     }
-    int64_t const max_size = stripe->fragments->sizes().max;
+    int64_t const max_size = shard->fragments->sizes().max;
     if (length && (fragment || length > max_size)) {
       SET_HANDLER(&CacheVC::openWriteCloseDataDone);
       write_len = std::min(length, max_size);
@@ -628,7 +628,7 @@ Lagain:
       return EVENT_CONT;
     }
   }
-  FragmentSizes const sizes     = stripe->fragments->sizes();
+  FragmentSizes const sizes     = shard->fragments->sizes();
   int64_t const       frag_size = sizes.target;
 
   int64_t ntodo       = static_cast<int64_t>(vio.ntodo() + length);
@@ -652,7 +652,7 @@ Lagain:
     vio.get_reader()->consume(avail);
     vio.ndone += avail;
     total_len += avail;
-    ATS_PROBE6(cache_rww_writer_produce, stripe->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), total_len, avail,
+    ATS_PROBE6(cache_rww_writer_produce, shard->fd, reinterpret_cast<intptr_t>(this), first_key.slice64(0), total_len, avail,
                od ? od->num_writers : 0);
   }
   length = static_cast<uint64_t>(towrite);
@@ -697,7 +697,7 @@ CacheVC::openWriteOverwrite(int event, Event *e)
     return EVENT_CONT;
   }
   if (fragment_read.status == FragmentStatus::FOUND) {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     od->first_ref = od->current(this->take_fragment());
     head_part     = part;
   }
@@ -717,7 +717,7 @@ CacheVC::openWriteStartDone(int event, Event *e)
     return EVENT_CONT;
   }
   {
-    OpenDir::Lock lock{stripe->open_dir, first_key};
+    OpenDir::Lock lock{shard->open_dir, first_key};
     if (_action.cancelled && !od->has_multiple_writers()) {
       goto Lcancel;
     }
@@ -760,10 +760,10 @@ CacheVC::openWriteStartDone(int event, Event *e)
 
 Lfailure:
   ts::Metrics::Counter::increment(cache_rsb.status[op_type].failure);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.status[op_type].failure);
+  ts::Metrics::Counter::increment(shard->cache_vol->vol_rsb.status[op_type].failure);
   _action.call_back(CACHE_EVENT_OPEN_WRITE_FAILED, reinterpret_cast<void *>(-err));
 Lcancel: {
-  OpenDir::Lock lock{stripe->open_dir, first_key};
+  OpenDir::Lock lock{shard->open_dir, first_key};
   od->reading_vec = false;
 }
   return openWriteCloseDir(event, e);

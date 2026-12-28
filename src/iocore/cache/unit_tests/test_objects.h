@@ -128,7 +128,7 @@ public:
   is_done()
   {
     SCOPED_MUTEX_LOCK(lock, this->mutex, this_ethread());
-    return last_event != 0 && !stripe()->open_dir.may_be_open(key.hash);
+    return last_event != 0 && !stripe()->shard.open_dir.may_be_open(key.hash);
   }
 
   StripeSM *
