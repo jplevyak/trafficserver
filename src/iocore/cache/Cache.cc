@@ -280,6 +280,19 @@ Cache::open_done()
   return 0;
 }
 
+#if TS_USE_HASHDB
+/// @return Where to note that the database at a path has failed, which is another file for each path.
+static std::string
+failure_path(std::string const &database_path)
+{
+  CryptoHash hash;
+  CryptoContext().hash_immediate(hash, database_path.data(), static_cast<int>(database_path.size()));
+  char name[CRYPTO_HEX_SIZE];
+  // The server can write there also without the rights it is started with.
+  return Layout::relative_to(Layout::get()->cachedir, std::string("hashdb_failed_") + hash.toHexStr(name) + ".txt");
+}
+#endif
+
 /// Make what stores part of a volume that is not on the disks.
 static FragmentEngine *
 new_engine(CacheVol const &cp)
@@ -292,6 +305,7 @@ new_engine(CacheVol const &cp)
       .size         = size,
       .average_size = cp.avg_obj_size > 0 ? cp.avg_obj_size : cache_config_min_average_object_size,
       .target_size  = static_cast<uint32_t>(std::max(cp.fragment_size, 0)),
+      .failure_path = failure_path(cp.path),
       .on_failure   = CacheProcessor::engine_failed,
     });
   }

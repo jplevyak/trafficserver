@@ -27,8 +27,15 @@
 #include "tscore/Diags.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
 #include <utility>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace
 {
@@ -163,10 +170,19 @@ HashDbEngine::HashDbEngine(Options options)
   _db->concurrency_         = N_THREADS;
   _db->io_uring_threads_    = 0; // That is for many reads at once.
   _db->init_data_per_index_ = std::max(_options.average_size / 3, MIN_INDEX_SHARE);
-  if (_db->slice(_options.path.c_str(), _options.size) != 0 || _db->open() != 0) {
+  std::error_code error;
+  bool const has_old_objects = !_options.failure_path.empty() && (std::filesystem::exists(_options.failure_path, error) || error);
+  if (has_old_objects) {
+    Warning("the hashdb database %s failed when it was last used, so it is cleared", _options.path.c_str());
+  }
+  if (_db->slice(_options.path.c_str(), _options.size) != 0 || (has_old_objects && _db->reinitialize() != 0) || _db->open() != 0) {
     Error("cannot open the hashdb database %s", _options.path.c_str());
     _has_failed = true;
     return;
+  }
+  if (has_old_objects && !std::filesystem::remove(_options.failure_path, error) && error) {
+    Warning("cannot remove %s, so the hashdb database is cleared again at the next start: %s", _options.failure_path.c_str(),
+            error.message().c_str());
   }
   _is_open = true;
 }
@@ -185,6 +201,7 @@ HashDbEngine::close()
     // The threads of the database still do what they were asked to.
     if (_db->close() != 0) {
       Error("the hashdb database %s could not save everything", _options.path.c_str());
+      this->_note_failure();
     }
   }
 }
@@ -652,6 +669,7 @@ HashDbEngine::_write_changes(CacheKey const &key)
     // It has to be opened again after a write failed.
     if (result < 0 && !_has_failed.exchange(true)) {
       Error("writing to the hashdb database %s failed", _options.path.c_str());
+      this->_note_failure();
       if (_options.on_failure) {
         _options.on_failure();
       }
@@ -666,6 +684,28 @@ HashDbEngine::_write_changes(CacheKey const &key)
       this->_drop_lookup(key);
       return;
     }
+  }
+}
+
+/// Have the database cleared when it is opened again, even if that is after a crash of the machine.
+void
+HashDbEngine::_note_failure() const
+{
+  if (_options.failure_path.empty()) {
+    return;
+  }
+  std::filesystem::path const path{_options.failure_path};
+  std::error_code             error;
+  std::filesystem::create_directories(path.parent_path(), error); // If that fails then so does the next.
+  std::string const text = _options.path + "\n";
+  int const         fd   = ::open(path.c_str(), O_WRONLY | O_CREAT, 0644);
+  // That it is there is enough, whatever is in it.
+  if (fd < 0 || ::write(fd, text.data(), text.size()) < 0 || ::fsync(fd) != 0) {
+    Error("cannot write %s: %s. %s has to be deleted or cleared before the next start, as it can have old objects", path.c_str(),
+          strerror(errno), _options.path.c_str());
+  }
+  if (fd >= 0) {
+    ::close(fd);
   }
 }
 

@@ -57,6 +57,14 @@ public:
     int         average_size = 0; ///< Of an object, for how large an index a new database gets.
     uint32_t    target_size  = 0; ///< Of a fragment, or 0 to use the setting for all.
 
+    /** A file that is there from when the database fails until it was cleared.
+
+        What was replaced or removed after a failure can still be in the database, so it is cleared when it is opened again. This
+        is not kept in the database or next to it, as that may be a device, and is what has failed. If it is empty then nothing is
+        noted.
+     */
+    std::string failure_path{};
+
     /// Is called once if it breaks after it was opened, by a thread of the database.
     std::function<void()> on_failure{};
   };
@@ -141,6 +149,7 @@ private:
   void _look_up(CacheKey const &key);
   void _end_lookup(CacheKey const &key, uint64_t serial, Hits const &hits);
   void _write_changes(CacheKey const &key);
+  void _note_failure() const;
   void _start_writing(CacheKey const &key);
   void _free(Hits const &hits) const;
 

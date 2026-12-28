@@ -61,8 +61,18 @@ public:
   std::unique_ptr<HashDbEngine>
   open(std::function<void()> on_failure = {}) const
   {
-    return std::make_unique<HashDbEngine>(
-      HashDbEngine::Options{.path = _path.string(), .size = DB_SIZE, .average_size = 8000, .on_failure = std::move(on_failure)});
+    return std::make_unique<HashDbEngine>(HashDbEngine::Options{.path         = _path.string(),
+                                                                .size         = DB_SIZE,
+                                                                .average_size = 8000,
+                                                                .failure_path = failure_path(),
+                                                                .on_failure   = std::move(on_failure)});
+  }
+
+  /// In a directory that is not there until the engine makes it.
+  std::string
+  failure_path() const
+  {
+    return _path.string() + ".state/failed";
   }
 
 private:
@@ -71,6 +81,7 @@ private:
   {
     std::error_code error;
     std::filesystem::remove(_path, error);
+    std::filesystem::remove_all(_path.string() + ".state", error);
   }
 
   std::filesystem::path _path;
@@ -370,6 +381,21 @@ TEST_CASE("A database that cannot be written has nothing any more", "[cache][has
   CHECK(get(*engine, key) == 0);
   engine = nullptr;
   CHECK(n_failures == 1);
+
+  // It can be used again, but without what it had.
+  CHECK(std::filesystem::exists(path.failure_path()));
+  engine = path.open();
+  REQUIRE(!engine->has_failed());
+  CHECK(!std::filesystem::exists(path.failure_path()));
+  CHECK(get(*engine, key) == 0);
+  CHECK(get(*engine, replaced) == 0);
+  REQUIRE(publish(*engine, {
+                             {.key = key, .ref = store(*engine, key, key, 'c')}
+  }) == PublishStatus::DONE);
+  // And that is only done once.
+  engine = nullptr;
+  engine = path.open();
+  CHECK(get(*engine, key) == 'c');
 }
 
 TEST_CASE("The cache works with fragments in a database", "[cache][hashdb]")

@@ -138,7 +138,9 @@ choose what is kept in memory, name the volume there or with ``@volume=`` in :fi
 
 If writing to a ``hashdb`` database fails, a warning is logged, what is in that volume is lost, and its objects go to the other
 volumes until |TS| is restarted. This is also so for objects that are assigned to the volume. If there is no other volume then
-nothing is cached. Delete the file before the restart, as it can still have objects that were replaced or removed after that.
+nothing is cached. The database is cleared at the restart, as it can still have objects that were replaced or removed after that.
+The file ``hashdb_failed_*.txt`` in the ``cachedir`` is there until then. If it cannot be written then an error is logged,
+and the database has to be deleted by hand.
 
 For :code:`volumes:spans` the keys are
 
