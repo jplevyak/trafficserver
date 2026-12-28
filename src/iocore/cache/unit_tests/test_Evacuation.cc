@@ -347,6 +347,7 @@ private:
     _stripe->aggregate_pending_writes(copied);
     REQUIRE(!_stripe->get_pending_writers().head);
     while (StripeWrite *write = copied.dequeue()) {
+      write->copy_to_write_buffer();
       eventProcessor.schedule_imm(write, ET_CALL, AIO_EVENT_DONE);
     }
     REQUIRE(!_stripe->is_io_in_progress());

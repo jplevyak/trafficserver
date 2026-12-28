@@ -897,24 +897,45 @@ StripeWrite::start()
 bool
 StripeWrite::_queue()
 {
-  STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
-  if (!lock.is_locked()) {
-    count_stripe_lock_contention(_stripe->cache_vol);
-    SET_HANDLER(&StripeWrite::_retry);
-    this_ethread()->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
-    return false;
+  bool is_done = false;
+  {
+    STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+    if (!lock.is_locked()) {
+      count_stripe_lock_contention(_stripe->cache_vol);
+      SET_HANDLER(&StripeWrite::_retry);
+      this_ethread()->schedule_in_local(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
+      return false;
+    }
+    SET_HANDLER(&StripeWrite::_done);
+    _stripe->queue_writer(this);
+    is_done = !_stripe->is_io_in_progress() && _stripe->aggWrite(EVENT_CALL, this) == EVENT_RETURN;
   }
-  SET_HANDLER(&StripeWrite::_done);
-  _stripe->queue_writer(this);
-  return !_stripe->is_io_in_progress() && _stripe->aggWrite(EVENT_CALL, this) == EVENT_RETURN;
+  if (is_done) {
+    this->copy_to_write_buffer();
+  }
+  return is_done;
+}
+
+void
+StripeWrite::copy_to_write_buffer()
+{
+  if (doc) {
+    doc->copy_from(*write);
+    if (cache_config_enable_checksum) {
+      doc->calculate_checksum();
+    }
+    doc = nullptr;
+    _stripe->finish_copy();
+  }
 }
 
 void
 StripeWrite::answer()
 {
+  ink_assert(!doc);
   write->pending = nullptr;
-  write->status  = is_copied ? StoreStatus::STORED : StoreStatus::FAILED;
-  write->ref     = is_copied ? StripeEngine::ref_to(dir) : FragmentRef{};
+  write->status  = has_space ? StoreStatus::STORED : StoreStatus::FAILED;
+  write->ref     = has_space ? StripeEngine::ref_to(dir) : FragmentRef{};
 }
 
 int

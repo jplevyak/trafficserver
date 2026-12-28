@@ -29,6 +29,7 @@
 #include "iocore/eventsystem/Continuation.h"
 
 class StripeSM;
+struct Doc;
 
 /** A fragment on its way to the write buffer of a stripe.
 
@@ -48,6 +49,13 @@ public:
    */
   bool start();
 
+  /** Copy the fragment to the space that it has in the write buffer.
+
+      The stripe only makes the space with its lock, as a copy takes far longer than all else that the lock is held for. So this
+      must be called before the writer is told, and where possible without that lock. It does nothing if there is no copy to make.
+   */
+  void copy_to_write_buffer();
+
   /// Give the answer to the writer.
   void answer();
 
@@ -57,7 +65,8 @@ public:
   uint32_t          size   = 0;          ///< Rounded, as it takes up in the stripe.
   uint32_t          serial = 0;          ///< The write of the stripe that it is part of.
   Dir               dir;                 ///< Where it was put. Until then, for one that is moved, where it was.
-  bool              is_copied = false;   ///< To the write buffer.
+  Doc              *doc       = nullptr; ///< What copy_to_write_buffer() has yet to fill in, if it has to.
+  bool              has_space = false;   ///< In the write buffer.
 
 private:
   /// What start() does once this counts as backlog, and again until it gets the stripe lock. Returns the same.

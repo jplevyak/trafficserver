@@ -37,7 +37,7 @@ Doc::size_for(FragmentWrite const &write)
 }
 
 void
-Doc::fill(FragmentWrite const &write)
+Doc::init(FragmentWrite const &write)
 {
   this->magic        = DOC_MAGIC;
   this->len          = size_for(write);
@@ -57,6 +57,11 @@ Doc::fill(FragmentWrite const &write)
   } else {
     this->unpin();
   }
+}
+
+void
+Doc::copy_from(FragmentWrite const &write)
+{
   write.copy_header(this->hdr());
   write.copy_data(this->data());
 }

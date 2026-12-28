@@ -75,8 +75,14 @@ struct Doc {
   /// The size of the document for a fragment.
   static uint32_t size_for(FragmentWrite const &write);
 
-  /// Make this the document for a fragment. It has room for size_for() bytes. What depends on the stripe is left clear.
-  void fill(FragmentWrite const &write);
+  /** Make this the document for a fragment, but without what is in that. See copy_from().
+
+      It has room for size_for() bytes. What depends on the stripe is left clear.
+   */
+  void init(FragmentWrite const &write);
+
+  /// Copy the header and the data of a fragment that this was made for. This takes far longer than init().
+  void copy_from(FragmentWrite const &write);
 
   /** Tell what is in a document.
 

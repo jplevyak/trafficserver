@@ -98,6 +98,7 @@ public:
       writes[i].reset(writers[i].make_write(stripe));
       REQUIRE(stripe->add_writer(writes[i].get()));
       REQUIRE(stripe->aggWrite(EVENT_CALL, writes[i].get()) == EVENT_RETURN);
+      writes[i]->copy_to_write_buffer();
       agg_len += writes[i]->size;
     }
     REQUIRE(!stripe->is_io_in_progress());
