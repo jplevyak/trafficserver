@@ -26,6 +26,7 @@
 #include "iocore/cache/Store.h"
 #include "P_CacheDisk.h"
 #include "P_CacheInternal.h"
+#include "P_RamCache.h"
 #include "StripeSM.h"
 #include "Stripe.h"
 #include "CacheShm.h"
@@ -62,6 +63,7 @@
 #include <numeric>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -1559,6 +1561,110 @@ fillExclusiveDisks(CacheVol *cp)
   return diskCount;
 }
 
+/** Give each shard that has a RAM cache its share of the memory.
+
+    A volume can have its own size. What that leaves of the size for all is shared by the others, in proportion to what they can
+    store.
+ */
+static void
+init_ram_caches()
+{
+  struct Part {
+    CacheShard *shard;
+    int64_t     size;       ///< In bytes, of what is stored.
+    int64_t     index_size; ///< In bytes, of the directory.
+  };
+  std::vector<Part> parts;
+  for (int i = 0; i < gnstripes; i++) {
+    StripeSM *stripe        = gstripes[i];
+    stripe->shard.ram_cache = new_RamCache();
+    parts.push_back({&stripe->shard, stripe->len, static_cast<int64_t>(stripe->dirlen())});
+  }
+  for (CacheVol *cp = cp_list.head; cp; cp = cp->link.next) {
+    for (int i = 0; cp->engine != EngineType::STRIPE && i < cp->num_vols; ++i) {
+      if (cp->shards[i]->ram_cache) {
+        int64_t const size = cp->shards[i]->fragments->capacity();
+        // As large as a stripe has for as many objects.
+        int const average = cp->avg_obj_size > 0 ? cp->avg_obj_size : cache_config_min_average_object_size;
+        parts.push_back({cp->shards[i], size, size / average * SIZEOF_DIR});
+      }
+    }
+  }
+
+  bool const is_auto     = cache_config_ram_cache_size == AUTO_SIZE_RAM_CACHE;
+  int64_t    shared_pool = 0;
+  if (!is_auto) {
+    // TODO, should we check the available system memories, or you will
+    //   OOM or swapout, that is not a good situation for the server
+    int64_t total_private_ram = 0;
+    for (CacheVol *cp = cp_list.head; cp; cp = cp->link.next) {
+      if (cp->ram_cache_size > 0 && !cp->ramcache_enabled) {
+        Warning("Volume %d has ram_cache_size=%" PRId64 " but ramcache=false, ignoring ram_cache_size", cp->vol_number,
+                cp->ram_cache_size);
+        cp->ram_cache_size = -1;
+      }
+      if (cp->ram_cache_size > 0) {
+        total_private_ram += cp->ram_cache_size;
+        Dbg(dbg_ctl_cache_init, "Volume %d has private RAM allocation: %" PRId64 " bytes (%" PRId64 " MB)", cp->vol_number,
+            cp->ram_cache_size, cp->ram_cache_size / (1024 * 1024));
+      }
+    }
+    shared_pool = cache_config_ram_cache_size - total_private_ram;
+    if (shared_pool < 0) {
+      Fatal("Total private RAM cache allocations (%" PRId64 " bytes) exceed global ram_cache.size (%" PRId64 " bytes). "
+            "Increase proxy.config.cache.ram_cache.size or reduce per-volume ram_cache_size allocations.",
+            total_private_ram, cache_config_ram_cache_size);
+    }
+    Dbg(dbg_ctl_ram_cache, "config: size = %" PRId64 ", cutoff = %" PRId64 "", cache_config_ram_cache_size,
+        cache_config_ram_cache_cutoff);
+    Dbg(dbg_ctl_cache_init, "Shared RAM cache pool (after private allocations): %" PRId64 " bytes (%" PRId64 " MB)", shared_pool,
+        shared_pool / (1024 * 1024));
+  }
+
+  int64_t                                   shared_size = 0; // Of all that is stored for volumes without a size of their own.
+  std::unordered_map<CacheVol const *, int> n_parts;
+  for (Part const &part : parts) {
+    ++n_parts[part.shard->cache_vol];
+    shared_size += part.shard->cache_vol->ram_cache_size <= 0 ? part.size : 0;
+  }
+
+  int64_t total_bytes = 0;
+  for (Part const &part : parts) {
+    CacheVol *cp = part.shard->cache_vol;
+    if (!cp->ramcache_enabled || cp->ram_cache_size == 0) {
+      continue;
+    }
+    int64_t bytes;
+    if (cp->ram_cache_size > 0) {
+      bytes = cp->ram_cache_size / n_parts[cp];
+    } else if (is_auto || shared_pool == 0) {
+      bytes = part.index_size * DEFAULT_RAM_CACHE_MULTIPLIER;
+    } else {
+      bytes = static_cast<int64_t>(shared_pool * (static_cast<double>(part.size) / shared_size));
+    }
+    part.shard->ram_cache->init(bytes, cp);
+    total_bytes += bytes;
+    ts::Metrics::Gauge::increment(cp->vol_rsb.ram_cache_bytes_total, bytes);
+    Dbg(dbg_ctl_cache_init, "Volume %d has a RAM cache of %" PRId64 " bytes (%" PRId64 " MB) for %s", cp->vol_number, bytes,
+        bytes / (1024 * 1024), part.shard->disk_path);
+  }
+  ts::Metrics::Gauge::store(cache_rsb.ram_cache_bytes_total, total_bytes);
+}
+
+RamCache *
+new_RamCache()
+{
+  Dbg(dbg_ctl_cache_init, "ram_cache algorithm = %d", cache_config_ram_cache_algorithm);
+  switch (cache_config_ram_cache_algorithm) {
+  case RAM_CACHE_ALGORITHM_LRU:
+    return new_RamCacheSplit(new_RamCacheLRU);
+  case RAM_CACHE_ALGORITHM_S3FIFO:
+    return new_RamCacheSplit(new_RamCacheS3FIFO);
+  default:
+    return new_RamCacheSplit(new_RamCacheCLFUS);
+  }
+}
+
 void
 CacheProcessor::cacheInitialized()
 {
@@ -1574,13 +1680,6 @@ CacheProcessor::cacheInitialized()
 
   int caches_ready  = 0;
   int cache_init_ok = 0;
-  /* allocate ram size in proportion to the disk space the
-     volume occupies */
-  int64_t total_size = 0; // count in HTTP & MIXT
-
-  total_size += theCache->cache_size;
-  Dbg(dbg_ctl_cache_init, "theCache, total_size = %" PRId64 " = %" PRId64 " MB", total_size,
-      total_size / ((1024 * 1024) / STORE_BLOCK_SIZE));
   if (theCache->ready == CacheInitState::FAILED) {
     Dbg(dbg_ctl_cache_init, "failed to initialize the cache for http: cache disabled");
     Warning("failed to initialize the cache for http: cache disabled\n");
@@ -1613,102 +1712,12 @@ CacheProcessor::cacheInitialized()
     Dbg(dbg_ctl_cache_init, "CacheProcessor::cacheInitialized - caches_ready=0x%0X, gnvol=%d", (unsigned int)caches_ready,
         gnstripes.load());
 
+    init_ram_caches();
+
     if (gnstripes) {
-      // new ram_caches, with algorithm from the config
-      static const char *const ram_cache_algorithm_name[] = {"CLFUS", "LRU", "S3-FIFO"};
-      int const                ram_alg                    = cache_config_ram_cache_algorithm;
-      Dbg(dbg_ctl_cache_init, "ram_cache algorithm = %d (%s)", ram_alg,
-          (ram_alg >= 0 && ram_alg <= RAM_CACHE_ALGORITHM_S3FIFO) ? ram_cache_algorithm_name[ram_alg] : "unknown");
-      for (int i = 0; i < gnstripes; i++) {
-        switch (cache_config_ram_cache_algorithm) {
-        default:
-        case RAM_CACHE_ALGORITHM_CLFUS:
-          gstripes[i]->ram_cache = new_RamCacheSplit(new_RamCacheCLFUS);
-          break;
-        case RAM_CACHE_ALGORITHM_LRU:
-          gstripes[i]->ram_cache = new_RamCacheSplit(new_RamCacheLRU);
-          break;
-        case RAM_CACHE_ALGORITHM_S3FIFO:
-          gstripes[i]->ram_cache = new_RamCacheSplit(new_RamCacheS3FIFO);
-          break;
-        }
-      }
-
-      // Calculate total private RAM allocations from per-volume configurations
-      int64_t http_ram_cache_size = 0;
-      int64_t total_private_ram   = 0;
-
-      if (cache_config_ram_cache_size != AUTO_SIZE_RAM_CACHE) {
-        CacheVol *cp = cp_list.head;
-
-        for (; cp; cp = cp->link.next) {
-          if (cp->ram_cache_size > 0 && !cp->ramcache_enabled) {
-            Warning("Volume %d has ram_cache_size=%" PRId64 " but ramcache=false, ignoring ram_cache_size", cp->vol_number,
-                    cp->ram_cache_size);
-            cp->ram_cache_size = -1;
-          }
-          if (cp->ram_cache_size > 0) {
-            total_private_ram += cp->ram_cache_size;
-            Dbg(dbg_ctl_cache_init, "Volume %d has private RAM allocation: %" PRId64 " bytes (%" PRId64 " MB)", cp->vol_number,
-                cp->ram_cache_size, cp->ram_cache_size / (1024 * 1024));
-          }
-        }
-
-        if (total_private_ram > 0) {
-          Dbg(dbg_ctl_cache_init, "Total private RAM allocations: %" PRId64 " bytes (%" PRId64 " MB)", total_private_ram,
-              total_private_ram / (1024 * 1024));
-        }
-      }
-
-      if (cache_config_ram_cache_size == AUTO_SIZE_RAM_CACHE) {
-        Dbg(dbg_ctl_cache_init, "cache_config_ram_cache_size == AUTO_SIZE_RAM_CACHE");
-      } else {
-        // we got configured memory size
-        // TODO, should we check the available system memories, or you will
-        //   OOM or swapout, that is not a good situation for the server
-        Dbg(dbg_ctl_cache_init, "%" PRId64 " != AUTO_SIZE_RAM_CACHE", cache_config_ram_cache_size);
-
-        // Calculate shared pool: global RAM cache size minus private allocations
-        int64_t shared_pool = cache_config_ram_cache_size - total_private_ram;
-
-        if (shared_pool < 0) {
-          Fatal("Total private RAM cache allocations (%" PRId64 " bytes) exceed global ram_cache.size (%" PRId64 " bytes). "
-                "Increase proxy.config.cache.ram_cache.size or reduce per-volume ram_cache_size allocations.",
-                total_private_ram, cache_config_ram_cache_size);
-        } else if (total_private_ram > 0) {
-          Dbg(dbg_ctl_cache_init, "Shared RAM cache pool (after private allocations): %" PRId64 " bytes (%" PRId64 " MB)",
-              shared_pool, shared_pool / (1024 * 1024));
-        }
-
-        http_ram_cache_size = static_cast<int64_t>((static_cast<double>(theCache->cache_size) / total_size) * shared_pool);
-
-        Dbg(dbg_ctl_cache_init, "http_ram_cache_size = %" PRId64 " = %" PRId64 "Mb", http_ram_cache_size,
-            http_ram_cache_size / (1024 * 1024));
-        int64_t stream_ram_cache_size = shared_pool - http_ram_cache_size;
-
-        Dbg(dbg_ctl_cache_init, "stream_ram_cache_size = %" PRId64 " = %" PRId64 "Mb", stream_ram_cache_size,
-            stream_ram_cache_size / (1024 * 1024));
-
-        // Dump some ram_cache size information in debug mode.
-        Dbg(dbg_ctl_ram_cache, "config: size = %" PRId64 ", cutoff = %" PRId64 "", cache_config_ram_cache_size,
-            cache_config_ram_cache_cutoff);
-      }
-
-      uint64_t total_cache_bytes     = 0; // bytes that can used in total_size
-      uint64_t total_direntries      = 0; // all the direntries in the cache
-      uint64_t used_direntries       = 0; //   and used
-      uint64_t total_ram_cache_bytes = 0; // Total RAM cache size across all volumes
-      uint64_t shared_cache_size     = 0; // Total cache size of volumes without explicit RAM allocations
-
-      // Calculate total cache size of volumes without explicit RAM allocations
-      if (http_ram_cache_size > 0) {
-        for (int i = 0; i < gnstripes; i++) {
-          if (gstripes[i]->cache_vol->ram_cache_size <= 0) {
-            shared_cache_size += (gstripes[i]->len >> STORE_BLOCK_SHIFT);
-          }
-        }
-        Dbg(dbg_ctl_cache_init, "Shared cache size (for RAM pool distribution): %" PRId64 " blocks", shared_cache_size);
-      }
+      uint64_t total_cache_bytes = 0; // bytes that can used in total_size
+      uint64_t total_direntries  = 0; // all the direntries in the cache
+      uint64_t used_direntries   = 0; //   and used
 
       // Recovery already debited the volume gauges; zero them before summing, as CachePeriodicMetricsUpdate() does.
       for (int i = 0; i < gnstripes; i++) {
@@ -1716,50 +1725,7 @@ CacheProcessor::cacheInitialized()
       }
 
       for (int i = 0; i < gnstripes; i++) {
-        StripeSM *stripe          = gstripes[i];
-        int64_t   ram_cache_bytes = 0;
-
-        // If RAM cache enabled, check if this volume has a private RAM cache allocation
-        if (stripe->cache_vol->ramcache_enabled && stripe->cache_vol->ram_cache_size != 0) {
-          if (stripe->cache_vol->ram_cache_size > 0) {
-            int64_t volume_stripe_count = 0;
-
-            for (int j = 0; j < gnstripes; j++) {
-              if (gstripes[j]->cache_vol == stripe->cache_vol) {
-                volume_stripe_count++;
-              }
-            }
-
-            if (volume_stripe_count > 0) {
-              ram_cache_bytes = stripe->cache_vol->ram_cache_size / volume_stripe_count;
-              Dbg(dbg_ctl_cache_init, "Volume %d stripe %d using private RAM allocation: %" PRId64 " bytes (%" PRId64 " MB)",
-                  stripe->cache_vol->vol_number, i, ram_cache_bytes, ram_cache_bytes / (1024 * 1024));
-            }
-          } else if (http_ram_cache_size == 0) {
-            // AUTO_SIZE_RAM_CACHE
-            ram_cache_bytes = stripe->dirlen() * DEFAULT_RAM_CACHE_MULTIPLIER;
-          } else {
-            // Use shared pool allocation - distribute only among volumes without explicit allocations
-            if (shared_cache_size > 0) {
-              ink_assert(stripe->cache != nullptr);
-              double factor = static_cast<double>(static_cast<int64_t>(stripe->len >> STORE_BLOCK_SHIFT)) / shared_cache_size;
-
-              Dbg(dbg_ctl_cache_init, "factor = %f (divisor = %" PRId64 ")", factor, shared_cache_size);
-              ram_cache_bytes = static_cast<int64_t>(http_ram_cache_size * factor);
-            } else {
-              ram_cache_bytes = 0;
-              Dbg(dbg_ctl_cache_init, "Volume %d stripe has no explicit RAM allocation, but shared pool is empty",
-                  stripe->cache_vol->vol_number);
-            }
-          }
-
-          stripe->ram_cache->init(ram_cache_bytes, stripe);
-          total_ram_cache_bytes += ram_cache_bytes;
-          ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes_total, ram_cache_bytes);
-
-          Dbg(dbg_ctl_cache_init, "CacheProcessor::cacheInitialized[%d] - ram_cache_bytes = %" PRId64 " = %" PRId64 "Mb", i,
-              ram_cache_bytes, ram_cache_bytes / (1024 * 1024));
-        }
+        StripeSM *stripe = gstripes[i];
 
         uint64_t vol_total_cache_bytes = stripe->len - stripe->dirlen();
         uint64_t vol_total_direntries  = stripe->directory.entries();
@@ -1778,7 +1744,6 @@ CacheProcessor::cacheInitialized()
         used_direntries += vol_used_direntries;
       }
 
-      ts::Metrics::Gauge::store(cache_rsb.ram_cache_bytes_total, total_ram_cache_bytes);
       ts::Metrics::Gauge::store(cache_rsb.bytes_total, total_cache_bytes);
       ts::Metrics::Gauge::store(cache_rsb.direntries_total, total_direntries);
       ts::Metrics::Gauge::store(cache_rsb.direntries_used, used_direntries);

@@ -263,7 +263,7 @@ store_compress_get(StripeSM &stripe, int config, const std::vector<char> &payloa
   cache_config_ram_cache_use_seen_filter  = 0;
 
   RamCacheCLFUS rc;
-  rc.init(1 << 20, &stripe);
+  rc.init(1 << 20, stripe.cache_vol);
 
   Ptr<IOBufferData> in  = make_buffer(payload);
   uint32_t          len = static_cast<uint32_t>(payload.size());
@@ -398,7 +398,7 @@ TEST_CASE("CLFUS reports a corrupted compressed entry rather than serving it", "
   cache_config_ram_cache_use_seen_filter  = 0;
 
   RamCacheCLFUS rc;
-  rc.init(1 << 20, &stripe);
+  rc.init(1 << 20, stripe.cache_vol);
 
   auto              payload = compressible_bytes(256 * 1024);
   uint32_t          len     = static_cast<uint32_t>(payload.size());
@@ -496,7 +496,7 @@ TEST_CASE("CLFUS decays hit count when sparing victims during eviction", "[cache
   cache_config_ram_cache_use_seen_filter = 0;
 
   RamCacheCLFUS rc;
-  rc.init(32 * 1024, &stripe);
+  rc.init(32 * 1024, stripe.cache_vol);
 
   auto buf  = make_buffer(compressible_bytes(8 * 1024));
   auto key1 = make_key(1);
@@ -533,7 +533,7 @@ TEST_CASE("CLFUS unconditionally promotes resident entries to the tail on hits",
   cache_config_ram_cache_use_seen_filter = 0;
 
   RamCacheCLFUS rc;
-  rc.init(64 * 1024, &stripe);
+  rc.init(64 * 1024, stripe.cache_vol);
 
   auto buf  = make_buffer(compressible_bytes(4 * 1024));
   auto key1 = make_key(1);
@@ -571,7 +571,7 @@ TEST_CASE("CLFUS history entry is refreshed on get() hit", "[cache][ramcache][cl
   cache_config_ram_cache_use_seen_filter = 0;
 
   RamCacheCLFUS rc;
-  rc.init(12 * 1024, &stripe);
+  rc.init(12 * 1024, stripe.cache_vol);
 
   auto buf  = make_buffer(compressible_bytes(8 * 1024));
   auto key1 = make_key(1);
@@ -630,7 +630,7 @@ TEST_CASE("CLFUS periodic epoch decay halves hit counts and decays average value
   cache_config_ram_cache_use_seen_filter = 0;
 
   RamCacheCLFUS rc;
-  rc.init(64 * 1024, &stripe);
+  rc.init(64 * 1024, stripe.cache_vol);
 
   auto buf  = make_buffer(compressible_bytes(4 * 1024));
   auto key1 = make_key(1);
@@ -672,7 +672,7 @@ TEST_CASE("CLFUS get-only traffic applies one decay per elapsed interval", "[cac
   cache_config_ram_cache_use_seen_filter = 0;
 
   RamCacheCLFUS rc;
-  rc.init(64 * 1024, &stripe);
+  rc.init(64 * 1024, stripe.cache_vol);
 
   auto buf = make_buffer(compressible_bytes(4 * 1024));
   auto key = make_key(1);
@@ -715,7 +715,7 @@ TEST_CASE("CLFUS seen filter admits a filtered key on its second sighting", "[ca
 
   // Room for two 8 KiB objects, not three.
   RamCacheCLFUS rc;
-  rc.init(20 * 1024, &stripe);
+  rc.init(20 * 1024, stripe.cache_vol);
 
   auto buf = make_buffer(compressible_bytes(8 * 1024));
   auto k1  = make_key(1);
@@ -779,7 +779,7 @@ TEST_CASE("CLFUS admission accounts for per-entry overhead", "[cache][ramcache][
   cache_config_ram_cache_use_seen_filter = 1;
 
   RamCacheCLFUS rc;
-  rc.init(32 * 1024, &stripe);
+  rc.init(32 * 1024, stripe.cache_vol);
 
   auto buf = make_buffer(compressible_bytes(8 * 1024));
   auto k1  = make_key(1);
@@ -822,7 +822,7 @@ TEST_CASE("CLFUS hashtable resizes after the seen filter is disabled", "[cache][
   cache_config_ram_cache_use_seen_filter = 1;
 
   RamCacheCLFUS rc;
-  rc.init(1024 * 1024, &stripe);
+  rc.init(1024 * 1024, stripe.cache_vol);
 
   // Inserting past 127 and then 251 objects resizes the hashtable twice with
   // the seen filter off; both resizes must leave _seen in a valid state.

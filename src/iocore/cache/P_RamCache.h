@@ -30,7 +30,7 @@
 
 #include <cstring>
 
-class StripeSM;
+struct CacheVol;
 
 /** An in-memory cache of documents.
 
@@ -48,7 +48,8 @@ public:
   virtual int     fixup(const CryptoHash *key, uint64_t old_auxkey, uint64_t new_auxkey)                          = 0;
   virtual int64_t size() const                                                                                    = 0;
 
-  virtual void init(int64_t max_bytes, StripeSM *stripe) = 0;
+  /// @a cache_vol is what this is part of, for its statistics.
+  virtual void init(int64_t max_bytes, CacheVol *cache_vol) = 0;
   virtual ~RamCache(){};
 
 protected:
@@ -89,3 +90,6 @@ RamCache *new_RamCacheS3FIFO();
     space for many objects.
  */
 RamCache *new_RamCacheSplit(RamCache *(*make_part)());
+
+/// Makes a cache that works as the settings say.
+RamCache *new_RamCache();

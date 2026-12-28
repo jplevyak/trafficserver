@@ -37,7 +37,7 @@
 #include <mutex>
 
 class EThread;
-class StripeSM;
+struct CacheVol;
 
 struct RamCacheCLFUSEntry {
   CryptoHash key;
@@ -83,12 +83,12 @@ public:
   int     fixup(const CryptoHash *key, uint64_t old_auxkey, uint64_t new_auxkey) override;
   int64_t size() const override;
 
-  void init(int64_t max_bytes, StripeSM *stripe) override;
+  void init(int64_t max_bytes, CacheVol *cache_vol) override;
 
   void compress_entries(EThread *thread, int do_at_most = INT_MAX);
 
   // TODO move it to private.
-  StripeSM *stripe = nullptr; // for stats
+  CacheVol *cache_vol = nullptr; // for stats
 private:
   mutable std::mutex _mutex; ///< Guards everything below, once @c init() is done.
 

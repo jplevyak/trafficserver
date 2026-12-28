@@ -63,7 +63,7 @@ struct FakePart : public RamCache {
   }
 
   void
-  init(int64_t bytes, StripeSM *) override
+  init(int64_t bytes, CacheVol *) override
   {
     max_bytes = bytes;
   }
@@ -223,7 +223,7 @@ TEST_CASE("A miss counts once if the caller looks again", "[cache][ramcache][spl
 
   static TestStripe stripe;
   RamCache         *cache = keep(new_RamCacheSplit(make));
-  cache->init(MB, &stripe.sm);
+  cache->init(MB, stripe.sm.cache_vol);
 
   auto              misses = [] { return ts::Metrics::Counter::load(cache_rsb.ram_cache_misses); };
   auto const        before = misses();
@@ -268,7 +268,7 @@ TEST_CASE("Threads can use a RAM cache without the stripe lock", "[cache][ramcac
   cache_config_ram_cache_compress        = CACHE_COMPRESSION_NONE;
   cache_config_ram_cache_use_seen_filter = 0;
   RamCache *cache                        = keep(test.make());
-  cache->init(MAX_BYTES, &stripe.sm);
+  cache->init(MAX_BYTES, stripe.sm.cache_vol);
   cache_config_ram_cache_compress = test.is_compressed ? CACHE_COMPRESSION_FASTLZ : CACHE_COMPRESSION_NONE;
 
   int64_t const     failures = ts::Metrics::Counter::load(cache_rsb.ram_cache_decompress_failures);
@@ -355,7 +355,7 @@ TEST_CASE("A hit does not put back what was replaced while it was decompressed",
   cache_config_ram_cache_compress        = CACHE_COMPRESSION_NONE;
   cache_config_ram_cache_use_seen_filter = 0;
   auto *cache                            = static_cast<RamCacheCLFUS *>(keep(new_RamCacheCLFUS()));
-  cache->init(64 * MB, &stripe.sm);
+  cache->init(64 * MB, stripe.sm.cache_vol);
   cache_config_ram_cache_compress = CACHE_COMPRESSION_FASTLZ;
 
   CryptoHash        key   = key_for(1);

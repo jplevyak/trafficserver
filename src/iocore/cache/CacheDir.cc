@@ -25,6 +25,7 @@
 #include "P_CacheDir.h"
 #include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
+#include "P_RamCache.h"
 #include "PreservationTable.h"
 #include "StripeEvacuator.h"
 #include "Stripe.h"
@@ -868,7 +869,7 @@ dir_lookaside_fixup(const CacheKey *key, StripeSM *stripe)
       DDbg(dbg_ctl_dir_lookaside, "fixup %X %X offset %" PRId64 " phase %d %d", key->slice32(0), key->slice32(1),
            dir_offset(&b->new_dir), dir_phase(&b->new_dir), res);
       int64_t o = dir_offset(&b->dir), n = dir_offset(&b->new_dir);
-      stripe->ram_cache->fixup(key, static_cast<uint64_t>(o), static_cast<uint64_t>(n));
+      stripe->shard.ram_cache->fixup(key, static_cast<uint64_t>(o), static_cast<uint64_t>(n));
       stripe->lookaside[i].remove(b);
       free_EvacuationBlock(b);
       return res;

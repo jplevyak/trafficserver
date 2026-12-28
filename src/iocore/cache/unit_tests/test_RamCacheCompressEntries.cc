@@ -88,7 +88,7 @@ make_cache(StripeSM &stripe)
   auto                                *rc         = new RamCacheCLFUS;
 
   all_caches.push_back(rc);
-  rc->init(1 << 20, &stripe);
+  rc->init(1 << 20, stripe.cache_vol);
   return rc;
 }
 

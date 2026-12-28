@@ -157,7 +157,7 @@ digest_fragment(StripeSM *stripe, Dir const &dir, CacheKey const &key, size_t nb
       if (cutoff_check && !is_from_memory) {
         uint64_t o       = dir_offset(&dir);
         CacheKey ram_key = key;
-        stripe->ram_cache->put(&ram_key, buf.get(), doc->len, copy_hdr, o);
+        stripe->shard.ram_cache->put(&ram_key, buf.get(), doc->len, copy_hdr, o);
       }
       if (!object_size) {
         // keep a pointer to it. In case the state machine decides to
@@ -355,11 +355,11 @@ StripeEngine::try_read(FragmentRead &read)
     return true;
   }
   // A hold needs the lock.
-  if (read.kind == FragmentKind::EARLIEST || !_stripe->ram_cache) {
+  if (read.kind == FragmentKind::EARLIEST || !_stripe->shard.ram_cache) {
     return false;
   }
 
-  int const state = _stripe->ram_cache->get(&read.key, &search.buf, static_cast<uint64_t>(dir_offset(&search.dir)), true);
+  int const state = _stripe->shard.ram_cache->get(&read.key, &search.buf, static_cast<uint64_t>(dir_offset(&search.dir)), true);
   if (state < RAM_HIT_COMPRESS_NONE) {
     return false;
   }
@@ -414,7 +414,7 @@ StripeEngine::_load_from_memory(FragmentRead &read, Search &search)
   int64_t const offset = dir_offset(&search.dir);
   size_t const  nbytes = dir_approx_size(&search.dir);
 
-  int const state     = _stripe->ram_cache->get(&read.key, &search.buf, static_cast<uint64_t>(offset));
+  int const state     = _stripe->shard.ram_cache->get(&read.key, &search.buf, static_cast<uint64_t>(offset));
   read.was_compressed = state > RAM_HIT_COMPRESS_NONE;
   if (state >= RAM_HIT_COMPRESS_NONE) {
     Dbg(dbg_ctl_cache_ram, "RAM cache hit");

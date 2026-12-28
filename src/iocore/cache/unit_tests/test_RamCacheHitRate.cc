@@ -91,7 +91,7 @@ make_cache(RamCache *(*factory)(), StripeSM &stripe, int64_t max_bytes)
   RamCache                       *rc         = factory();
 
   all_caches.push_back(rc);
-  rc->init(max_bytes, &stripe);
+  rc->init(max_bytes, stripe.cache_vol);
   return rc;
 }
 

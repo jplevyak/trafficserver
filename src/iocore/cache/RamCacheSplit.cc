@@ -44,11 +44,11 @@ public:
   explicit RamCacheSplit(RamCache *(*make_part)()) : _make_part(make_part) {}
 
   void
-  init(int64_t max_bytes, StripeSM *stripe) override
+  init(int64_t max_bytes, CacheVol *cache_vol) override
   {
     int64_t const count = std::clamp<int64_t>(max_bytes / MIN_PART_BYTES, 1, MAX_PARTS);
     for (int64_t i = 0; i < count; ++i) {
-      _parts.emplace_back(_make_part())->init(max_bytes / count, stripe);
+      _parts.emplace_back(_make_part())->init(max_bytes / count, cache_vol);
     }
   }
 

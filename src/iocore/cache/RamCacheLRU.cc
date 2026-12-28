@@ -54,7 +54,7 @@ struct RamCacheLRU : public RamCache {
   int     fixup(const CryptoHash *key, uint64_t old_auxkey, uint64_t new_auxkey) override;
   int64_t size() const override;
 
-  void init(int64_t max_bytes, StripeSM *stripe) override;
+  void init(int64_t max_bytes, CacheVol *cache_vol) override;
 
   // private
   mutable std::mutex mutex; ///< Guards everything below.
@@ -63,7 +63,7 @@ struct RamCacheLRU : public RamCache {
   DList(RamCacheLRUEntry, hash_link) *bucket = nullptr;
   int       nbuckets                         = 0;
   int       ibuckets                         = 0;
-  StripeSM *stripe                           = nullptr;
+  CacheVol *cache_vol                        = nullptr;
 
   void              resize_hashtable();
   RamCacheLRUEntry *remove(RamCacheLRUEntry *e);
@@ -129,9 +129,9 @@ RamCacheLRU::resize_hashtable()
 }
 
 void
-RamCacheLRU::init(int64_t abytes, StripeSM *astripe)
+RamCacheLRU::init(int64_t abytes, CacheVol *acache_vol)
 {
-  stripe    = astripe;
+  cache_vol = acache_vol;
   max_bytes = abytes;
   DDbg(dbg_ctl_ram_cache, "initializing ram_cache %" PRId64 " bytes", abytes);
   if (!max_bytes) {
@@ -159,7 +159,7 @@ RamCacheLRU::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey, 
       DDbg(dbg_ctl_ram_cache, "get %X %" PRIu64 " MISS", key->slice32(3), auxkey);
       if (!will_retry) {
         ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
-        ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_misses);
+        ts::Metrics::Counter::increment(cache_vol->vol_rsb.ram_cache_misses);
       }
       return 0;
     }
@@ -177,7 +177,7 @@ RamCacheLRU::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey, 
   }
   DDbg(dbg_ctl_ram_cache, "get %X %" PRIu64 " HIT", key->slice32(3), auxkey);
   ts::Metrics::Counter::increment(cache_rsb.ram_cache_hits);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_hits);
+  ts::Metrics::Counter::increment(cache_vol->vol_rsb.ram_cache_hits);
   return 1;
 }
 
@@ -190,7 +190,7 @@ RamCacheLRU::remove(RamCacheLRUEntry *e)
   lru.remove(e);
   bytes -= ENTRY_OVERHEAD + e->data->block_size();
   ts::Metrics::Gauge::decrement(cache_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->data->block_size());
-  ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->data->block_size());
+  ts::Metrics::Gauge::decrement(cache_vol->vol_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->data->block_size());
 
   DDbg(dbg_ctl_ram_cache, "put %X %" PRIu64 " FREED", e->key.slice32(3), e->auxkey);
   e->data = nullptr;
@@ -236,7 +236,7 @@ RamCacheLRU::put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy, u
           e->copy  = true;
           bytes   += delta;
           ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, delta);
-          ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, delta);
+          ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, delta);
         }
         return 1;
       } else { // discard when aux keys conflict
@@ -287,7 +287,7 @@ RamCacheLRU::put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy, u
   bytes += ENTRY_OVERHEAD + e->data->block_size();
   objects++;
   ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->data->block_size());
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->data->block_size());
+  ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->data->block_size());
   while (bytes > max_bytes) {
     RamCacheLRUEntry *ee = lru.dequeue();
     if (ee) {

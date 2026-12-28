@@ -25,6 +25,7 @@
 #include "stripe_lock_holder.h"
 
 #include "../P_CacheDir.h"
+#include "../P_RamCache.h"
 #include "../P_CacheDoc.h"
 #include "../P_CacheInternal.h"
 #include "../RamCacheCLFUS.h"
@@ -1424,7 +1425,7 @@ OpenReadStartHeadTest::add_cases()
         Ptr<IOBufferData> data = make_http_doc(*key);
         // The second put is for a RAM cache that only admits what it has seen before.
         for (int i = 0; i < 2; ++i) {
-          _stripe->ram_cache->put(key.get(), data.get(), reinterpret_cast<Doc *>(data->data())->len, false, block + 1);
+          _stripe->shard.ram_cache->put(key.get(), data.get(), reinterpret_cast<Doc *>(data->data())->len, false, block + 1);
         }
         REQUIRE(_stripe->directory.insert(key.get(), _stripe, &dir));
         *next = block + 1;
@@ -1543,9 +1544,9 @@ OpenReadStartHeadTest::add_cases()
 
       // It is only replaced for this case, and kept, as the entries are not all freed.
       static std::vector<RamCache *> &all = *new std::vector<RamCache *>;
-      *saved                              = {_stripe->ram_cache, cache_config_ram_cache_compress};
+      *saved                              = {_stripe->shard.ram_cache, cache_config_ram_cache_compress};
       RamCache *ram_cache = all.emplace_back(is_clfus ? new_RamCacheCLFUS() : is_lru ? new_RamCacheLRU() : new_RamCacheS3FIFO());
-      ram_cache->init(1 << 20, _stripe);
+      ram_cache->init(1 << 20, _stripe->cache_vol);
 
       Entry const       entry = insert_entry(_stripe, key->hash, next_block());
       Ptr<IOBufferData> data  = make_http_doc(key->hash, -1, {}, is_copy);
@@ -1580,7 +1581,7 @@ OpenReadStartHeadTest::add_cases()
       }
       {
         SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
-        _stripe->ram_cache = ram_cache;
+        _stripe->shard.ram_cache = ram_cache;
       }
       if (c.has_writer) {
         ++_stripe->shard.open_dir.occupancy[OpenDir::index_of(key->hash)];
@@ -1627,7 +1628,7 @@ OpenReadStartHeadTest::add_cases()
         EXPECT(probe_offset(_stripe, key->hash) == 0);
       }
       SCOPED_MUTEX_LOCK(lock, _stripe->mutex, this_ethread());
-      _stripe->ram_cache              = saved->first;
+      _stripe->shard.ram_cache        = saved->first;
       cache_config_ram_cache_compress = saved->second;
     });
   }

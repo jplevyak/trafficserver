@@ -25,7 +25,6 @@
 
 #include "P_CacheDir.h"
 #include "P_CacheDisk.h"
-#include "P_RamCache.h"
 #include "AggregateWriteBuffer.h"
 #include "CacheShard.h"
 #include "PreservationTable.h"
@@ -58,7 +57,6 @@
 struct Cache;
 struct StripeInitInfo;
 class StripeEvacuator;
-class RamCache;
 
 /**
   @class StripeSM
@@ -129,7 +127,6 @@ public:
 
   CacheDisk *disk{};
 
-  RamCache            *ram_cache = nullptr;
   CacheShard           shard{disk->path, fd}; ///< Has the objects that are stored here.
   StripeEngine         stripe_engine{this, &shard.open_dir};
   DLL<EvacuationBlock> lookaside[LOOKASIDE_SIZE];

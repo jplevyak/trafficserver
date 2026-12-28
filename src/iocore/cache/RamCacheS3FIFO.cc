@@ -74,7 +74,7 @@ struct RamCacheS3FIFO : public RamCache {
   int     put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy = false, uint64_t auxkey = 0) override;
   int     fixup(const CryptoHash *key, uint64_t old_auxkey, uint64_t new_auxkey) override;
   int64_t size() const override;
-  void    init(int64_t max_bytes, StripeSM *stripe) override;
+  void    init(int64_t max_bytes, CacheVol *cache_vol) override;
 
 private:
   mutable std::mutex _mutex; ///< Guards everything below, once @c init() is done.
@@ -95,7 +95,7 @@ private:
   DList(RamCacheS3FIFOEntry, hash_link) *_bucket = nullptr;
   int       _nbuckets                            = 0;
   int       _ibuckets                            = 0;
-  StripeSM *_stripe                              = nullptr;
+  CacheVol *_cache_vol                           = nullptr;
 
   void                 _resize_hashtable();
   RamCacheS3FIFOEntry *_lookup(const CryptoHash *key, uint64_t auxkey);
@@ -138,9 +138,9 @@ RamCacheS3FIFO::_resize_hashtable()
 }
 
 void
-RamCacheS3FIFO::init(int64_t abytes, StripeSM *astripe)
+RamCacheS3FIFO::init(int64_t abytes, CacheVol *acache_vol)
 {
-  _stripe    = astripe;
+  _cache_vol = acache_vol;
   _max_bytes = abytes;
   if (!_max_bytes) {
     return;
@@ -215,7 +215,7 @@ RamCacheS3FIFO::_remove(RamCacheS3FIFOEntry *e)
       _m_bytes -= resident;
     }
     ts::Metrics::Gauge::decrement(cache_rsb.ram_cache_bytes, resident);
-    ts::Metrics::Gauge::decrement(_stripe->cache_vol->vol_rsb.ram_cache_bytes, resident);
+    ts::Metrics::Gauge::decrement(_cache_vol->vol_rsb.ram_cache_bytes, resident);
     _objects--;
   }
   _unlink_hash(e);
@@ -245,7 +245,7 @@ RamCacheS3FIFO::_to_ghost(RamCacheS3FIFOEntry *e)
   _seg[SEG_SMALL].remove(e);
   _s_bytes -= ENTRY_OVERHEAD + e->size;
   ts::Metrics::Gauge::decrement(cache_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->size);
-  ts::Metrics::Gauge::decrement(_stripe->cache_vol->vol_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->size);
+  ts::Metrics::Gauge::decrement(_cache_vol->vol_rsb.ram_cache_bytes, ENTRY_OVERHEAD + e->size);
   e->data = nullptr;
   e->seg  = SEG_GHOST;
   e->freq = 0;
@@ -338,7 +338,7 @@ RamCacheS3FIFO::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxke
     if (!e || e->seg == SEG_GHOST) {
       if (!will_retry) {
         ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
-        ts::Metrics::Counter::increment(_stripe->cache_vol->vol_rsb.ram_cache_misses);
+        ts::Metrics::Counter::increment(_cache_vol->vol_rsb.ram_cache_misses);
       }
       return 0;
     }
@@ -358,7 +358,7 @@ RamCacheS3FIFO::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxke
     (*ret_data) = copy_data_out(stored.get(), len);
   }
   ts::Metrics::Counter::increment(cache_rsb.ram_cache_hits);
-  ts::Metrics::Counter::increment(_stripe->cache_vol->vol_rsb.ram_cache_hits);
+  ts::Metrics::Counter::increment(_cache_vol->vol_rsb.ram_cache_hits);
   return 1;
 }
 
@@ -412,7 +412,7 @@ RamCacheS3FIFO::put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy
               _m_bytes += delta;
             }
             ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, delta);
-            ts::Metrics::Gauge::increment(_stripe->cache_vol->vol_rsb.ram_cache_bytes, delta);
+            ts::Metrics::Gauge::increment(_cache_vol->vol_rsb.ram_cache_bytes, delta);
           }
           return 1;
         }
@@ -467,7 +467,7 @@ RamCacheS3FIFO::put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy
   _objects++;
   _nentries++;
   ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, need);
-  ts::Metrics::Gauge::increment(_stripe->cache_vol->vol_rsb.ram_cache_bytes, need);
+  ts::Metrics::Gauge::increment(_cache_vol->vol_rsb.ram_cache_bytes, need);
 
   if (_nentries > _nbuckets * 0.75) {
     ++_ibuckets;

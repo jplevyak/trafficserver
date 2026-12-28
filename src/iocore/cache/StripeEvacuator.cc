@@ -25,6 +25,7 @@
 #include "P_CacheAlternateVector.h"
 #include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
+#include "P_RamCache.h"
 #include "PreservationTable.h"
 #include "StripeSM.h"
 
@@ -101,8 +102,8 @@ StripeEvacuator::_copied(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED *
     // tells which this is.
     if (dir_compare_tag(&from, &doc->first_key)) {
       if (_stripe->directory.overwrite(&doc->first_key, _stripe, &to, &from)) {
-        _stripe->ram_cache->fixup(&doc->first_key, static_cast<uint64_t>(dir_offset(&from)),
-                                  static_cast<uint64_t>(dir_offset(&to)));
+        _stripe->shard.ram_cache->fixup(&doc->first_key, static_cast<uint64_t>(dir_offset(&from)),
+                                        static_cast<uint64_t>(dir_offset(&to)));
         _stripe->stripe_engine.tell_moved(doc->first_key, from, to);
       }
     } else {

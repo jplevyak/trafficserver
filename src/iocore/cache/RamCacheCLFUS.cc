@@ -187,7 +187,7 @@ RamCacheCLFUS::~RamCacheCLFUS()
   while (RamCacheCLFUSEntry *e = this->_lru[0].dequeue()) {
     this->_bytes -= e->size + entry_overhead;
     ts::Metrics::Gauge::decrement(cache_rsb.ram_cache_bytes, e->size);
-    ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.ram_cache_bytes, e->size);
+    ts::Metrics::Gauge::decrement(cache_vol->vol_rsb.ram_cache_bytes, e->size);
     this->_objects--;
     e->data = nullptr;
     THREAD_FREE(e, ramCacheCLFUSEntryAllocator, this_thread());
@@ -230,10 +230,10 @@ RamCacheCLFUS::_resize_hashtable()
 }
 
 void
-RamCacheCLFUS::init(int64_t abytes, StripeSM *astripe)
+RamCacheCLFUS::init(int64_t abytes, CacheVol *acache_vol)
 {
-  ink_assert(astripe != nullptr);
-  stripe                 = astripe;
+  ink_assert(acache_vol != nullptr);
+  cache_vol              = acache_vol;
   this->_max_bytes       = abytes;
   this->_last_decay_time = ink_get_hrtime();
   DDbg(dbg_ctl_ram_cache, "initializing ram_cache %" PRId64 " bytes", abytes);
@@ -316,13 +316,13 @@ namespace
 // proxy.config.log.throttling_interval_msec and reports its own suppression
 // count.
 void
-note_decompress_failure(StripeSM *stripe, const CryptoHash *key, int type, uint32_t len, uint32_t compressed_len,
+note_decompress_failure(CacheVol *cache_vol, const CryptoHash *key, int type, uint32_t len, uint32_t compressed_len,
                         const char *detail)
 {
   SiteThrottledWarning("RAM cache decompression failed: type %d len %u compressed_len %u key %X: %s; entry dropped", type, len,
                        compressed_len, key->slice32(3), detail);
   ts::Metrics::Counter::increment(cache_rsb.ram_cache_decompress_failures);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_decompress_failures);
+  ts::Metrics::Counter::increment(cache_vol->vol_rsb.ram_cache_decompress_failures);
 }
 
 enum class Decompress {
@@ -472,7 +472,7 @@ RamCacheCLFUS::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey
       goto Lmiss;
     }
     if (result == Decompress::FAILED) {
-      note_decompress_failure(stripe, key, type, len, compressed_len, detail);
+      note_decompress_failure(cache_vol, key, type, len, compressed_len, detail);
       ats_free(b);
     } else {
       IOBufferData *data = new_xmalloc_IOBufferData(b, len);
@@ -491,7 +491,7 @@ RamCacheCLFUS::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey
         int64_t delta  = (static_cast<int64_t>(e->compressed_len)) - static_cast<int64_t>(e->size);
         this->_bytes  += delta;
         ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, delta);
-        ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, delta);
+        ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, delta);
         e->size = e->compressed_len;
         check_accounting(this);
         e->flag_bits.compressed = 0;
@@ -504,13 +504,13 @@ RamCacheCLFUS::get(CryptoHash *key, Ptr<IOBufferData> *ret_data, uint64_t auxkey
   }
 Lhit:
   ts::Metrics::Counter::increment(cache_rsb.ram_cache_hits);
-  ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_hits);
+  ts::Metrics::Counter::increment(cache_vol->vol_rsb.ram_cache_hits);
   DDbg(dbg_ctl_ram_cache, "get %X %" PRId64 " len %u HIT", key->slice32(3), auxkey, len);
   return RAM_HIT_COMPRESS_NONE + type;
 Lmiss:
   if (!will_retry) {
     ts::Metrics::Counter::increment(cache_rsb.ram_cache_misses);
-    ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_misses);
+    ts::Metrics::Counter::increment(cache_vol->vol_rsb.ram_cache_misses);
   }
   return 0;
 }
@@ -580,7 +580,7 @@ RamCacheCLFUS::_destroy(RamCacheCLFUSEntry *e)
     this->_objects--;
     this->_bytes -= e->size + entry_overhead;
     ts::Metrics::Gauge::decrement(cache_rsb.ram_cache_bytes, e->size);
-    ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.ram_cache_bytes, e->size);
+    ts::Metrics::Gauge::decrement(cache_vol->vol_rsb.ram_cache_bytes, e->size);
     e->data = nullptr;
   } else {
     this->_history--;
@@ -598,7 +598,7 @@ RamCacheCLFUS::compress_entries(EThread * /* thread ATS_UNUSED */, int do_at_mos
   if (!cache_config_ram_cache_compress) {
     return;
   }
-  ink_assert(stripe != nullptr);
+  ink_assert(cache_vol != nullptr);
 #ifdef HAVE_ZSTD_H
   if (cache_config_ram_cache_compress == CACHE_COMPRESSION_ZSTD && zstd_cctx() == nullptr) {
     // The per-thread context failed to allocate, and that failure is sticky
@@ -610,7 +610,7 @@ RamCacheCLFUS::compress_entries(EThread * /* thread ATS_UNUSED */, int do_at_mos
     // data, so they stay eligible. Deliberately not counted in
     // ram_cache.compress.failure: that counter means entries the codec could
     // not compress, and incrementing here once per pass would make it climb
-    // once a second per stripe for the life of the thread. The one-time
+    // once a second per RAM cache for the life of the thread. The one-time
     // Warning in zstd_cctx() is what reports this condition.
     return;
   }
@@ -765,7 +765,7 @@ RamCacheCLFUS::compress_entries(EThread * /* thread ATS_UNUSED */, int do_at_mos
       }
       if (failed) {
         ts::Metrics::Counter::increment(cache_rsb.ram_cache_compress_failures);
-        ts::Metrics::Counter::increment(stripe->cache_vol->vol_rsb.ram_cache_compress_failures);
+        ts::Metrics::Counter::increment(cache_vol->vol_rsb.ram_cache_compress_failures);
         if (transient) {
           // An allocation failure inside the codec is not a property of the
           // data, so do not record it as permanently incompressible; leave the
@@ -790,7 +790,7 @@ RamCacheCLFUS::compress_entries(EThread * /* thread ATS_UNUSED */, int do_at_mos
         int64_t delta      = (static_cast<int64_t>(l)) - static_cast<int64_t>(e->size);
         this->_bytes      += delta;
         ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, delta);
-        ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, delta);
+        ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, delta);
         e->size = l;
       } else {
         ats_free(b);
@@ -800,7 +800,7 @@ RamCacheCLFUS::compress_entries(EThread * /* thread ATS_UNUSED */, int do_at_mos
         int64_t delta  = (static_cast<int64_t>(e->len)) - static_cast<int64_t>(e->size);
         this->_bytes  += delta;
         ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, delta);
-        ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, delta);
+        ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, delta);
         e->size = e->len;
         l       = e->len;
       }
@@ -830,7 +830,7 @@ RamCacheCLFUS::_requeue_victims(Que(RamCacheCLFUSEntry, lru_link) & victims)
   while ((victim = victims.dequeue())) {
     this->_bytes += victim->size + entry_overhead;
     ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, victim->size);
-    ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, victim->size);
+    ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, victim->size);
     victim->hits = requeue_hits(victim->hits);
     this->_lru[0].enqueue(victim);
   }
@@ -882,7 +882,7 @@ RamCacheCLFUS::put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy,
       int64_t delta  = (static_cast<int64_t>(size)) - static_cast<int64_t>(e->size);
       this->_bytes  += delta;
       ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, delta);
-      ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, delta);
+      ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, delta);
       if (!copy) {
         e->size = size;
         e->data = data;
@@ -947,7 +947,7 @@ RamCacheCLFUS::put(CryptoHash *key, IOBufferData *data, uint32_t len, bool copy,
     }
     this->_bytes -= victim->size + entry_overhead;
     ts::Metrics::Gauge::decrement(cache_rsb.ram_cache_bytes, victim->size);
-    ts::Metrics::Gauge::decrement(stripe->cache_vol->vol_rsb.ram_cache_bytes, victim->size);
+    ts::Metrics::Gauge::decrement(cache_vol->vol_rsb.ram_cache_bytes, victim->size);
     victims.enqueue(victim);
     if (victim == this->_compressed) {
       this->_compressed = nullptr;
@@ -983,7 +983,7 @@ Linsert:
     if (this->_bytes + needed + victim->size + entry_overhead <= this->_max_bytes) {
       this->_bytes += victim->size + entry_overhead;
       ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, victim->size);
-      ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, victim->size);
+      ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, victim->size);
       victim->hits = requeue_hits(victim->hits);
       this->_lru[0].enqueue(victim);
     } else {
@@ -1014,7 +1014,7 @@ Linsert:
   e->flag_bits.copy  = copy;
   this->_bytes      += size + entry_overhead;
   ts::Metrics::Gauge::increment(cache_rsb.ram_cache_bytes, size);
-  ts::Metrics::Gauge::increment(stripe->cache_vol->vol_rsb.ram_cache_bytes, size);
+  ts::Metrics::Gauge::increment(cache_vol->vol_rsb.ram_cache_bytes, size);
   e->size = size;
   this->_objects++;
   this->_lru[0].enqueue(e);
