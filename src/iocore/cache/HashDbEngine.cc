@@ -294,8 +294,8 @@ HashDbEngine::store(FragmentWrite &write)
   auto value       = std::make_shared<Value>();
   value->size      = static_cast<uint32_t>(record.size());
   value->is_synced = write.is_synced;
-  value->bytes     = std::make_unique_for_overwrite<char[]>(value->size);
-  char *header     = value->bytes.get() + sizeof(Record);
+  value->bytes.reset(new char[value->size]);
+  char *header = value->bytes.get() + sizeof(Record);
   std::memcpy(value->bytes.get(), &record, sizeof(record));
   write.copy_header(header);
   std::memset(header + record.header_size, 0, record.data_offset() - record.header_size);
@@ -598,9 +598,9 @@ HashDbEngine::_end_lookup(CacheKey const &key, uint64_t serial, Hits const &hits
   uint32_t               size = 0;
   std::shared_ptr<Value> value;
   if (void const *bytes = _newest(hits, key, size); bytes) {
-    value        = std::make_shared<Value>();
-    value->size  = size;
-    value->bytes = std::make_unique_for_overwrite<char[]>(size);
+    value       = std::make_shared<Value>();
+    value->size = size;
+    value->bytes.reset(new char[size]);
     std::memcpy(value->bytes.get(), bytes, size);
   }
   std::lock_guard lock{_mutex};
