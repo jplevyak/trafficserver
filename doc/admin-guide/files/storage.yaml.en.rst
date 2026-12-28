@@ -123,7 +123,7 @@ For :code:`volumes` the keys are
 |                  |             |    if |TS| was built with ``ENABLE_HASHDB``. Pinning and cache scans do not work with it.               |
 |                  |             |                                                                                                         |
 |                  |             | All but ``stripe`` need an absolute ``size`` of at least 128M, which is no part of the spans, and       |
-|                  |             | cannot have ``spans``. The ``ram_cache`` keys do not apply to them.                                     |
+|                  |             | cannot have ``spans``. The ``ram_cache`` keys do not apply to ``memory``.                               |
 +------------------+-------------+---------------------------------------------------------------------------------------------------------+
 | path             | string      | The file or device for the engine ``hashdb``, which needs it. A file is made if it is not there. The    |
 |                  |             | size of one that is there does not change. **What is on a device is overwritten.**                      |

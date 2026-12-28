@@ -1334,8 +1334,8 @@ register_cache_stats(CacheStatsBlock *rsb, const std::string &prefix)
 void
 cplist_apply_config_settings(CacheVol *cp, const ConfigVol *config_vol)
 {
-  // The other engines have no RAM cache.
-  cp->ramcache_enabled = config_vol->ramcache_enabled && config_vol->engine == EngineType::STRIPE;
+  // What is in memory already needs no RAM cache.
+  cp->ramcache_enabled = config_vol->ramcache_enabled && config_vol->engine != EngineType::MEMORY;
   cp->avg_obj_size     = config_vol->avg_obj_size;
   cp->fragment_size    = config_vol->fragment_size;
   cp->ram_cache_size   = config_vol->ram_cache_size;

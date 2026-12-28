@@ -27,6 +27,8 @@
 #include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
 #include "MemoryEngine.h"
+#include "P_RamCache.h"
+#include "RamCachedEngine.h"
 #if TS_USE_HASHDB
 #include "HashDbEngine.h"
 #endif
@@ -306,6 +308,10 @@ new_shard(CacheVol *cp, int index)
   auto *shard      = new CacheShard(cp->path.empty() ? "memory" : cp->path.c_str(), -1);
   shard->fragments = new_engine(*cp);
   shard->cache_vol = cp;
+  if (cp->ramcache_enabled && cp->ram_cache_size != 0) {
+    shard->ram_cache = new_RamCache();
+    shard->fragments = new RamCachedEngine(std::unique_ptr<FragmentEngine>(shard->fragments), shard->ram_cache, cp);
+  }
 
   std::string const name = std::string(shard->disk_path) + " " + std::to_string(cp->vol_number) + ":" + std::to_string(index);
   CryptoContext().hash_immediate(shard->hash_id, name.data(), static_cast<int>(name.size()));

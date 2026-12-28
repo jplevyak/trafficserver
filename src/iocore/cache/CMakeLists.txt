@@ -34,6 +34,7 @@ add_library(
     FragmentEngine.cc
     MemoryEngine.cc
     PreservationTable.cc
+    RamCachedEngine.cc
     RamCacheCLFUS.cc
     RamCacheLRU.cc
     RamCacheS3FIFO.cc
@@ -120,6 +121,7 @@ if(BUILD_TESTING)
   add_cache_test(LockFreeRead unit_tests/test_LockFreeRead.cc)
   add_cache_test(FragmentEngine unit_tests/test_FragmentEngine.cc)
   add_cache_test(MemoryEngine unit_tests/test_MemoryEngine.cc)
+  add_cache_test(RamCachedEngine unit_tests/test_RamCachedEngine.cc)
   if(TS_USE_HASHDB)
     add_cache_test(HashDbEngine unit_tests/test_HashDbEngine.cc)
   endif()
