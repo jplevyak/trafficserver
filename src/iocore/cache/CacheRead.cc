@@ -1081,6 +1081,7 @@ CacheVC::openReadStartHead(int event, Event *e)
   // For zero-length documents, don't attempt to read additional fragments.
   if (doc_len == 0 && !f.single_fragment) {
     f.single_fragment = true;
+    doc_pos           = part.data_end(); // What is in this fragment is the metadata, and maybe the body of another alternate.
   }
   if (!f.single_fragment) {
     goto Learliest;

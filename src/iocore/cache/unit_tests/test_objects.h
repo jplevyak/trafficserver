@@ -103,7 +103,7 @@ public:
         cache_set_http_info(_vc, &stored);
       }
       if (!_is_update) {
-        _vio = _vc->do_io_write(this, size, _data_reader);
+        _vio = _vc->do_io_write(this, is_length_known ? size : INT64_MAX, _data_reader);
         return EVENT_CONT;
       }
       _is_update = _is_removed = false;
@@ -111,8 +111,12 @@ public:
     case VC_EVENT_WRITE_READY:
       if (_fill()) {
         _vio->reenable();
+        return EVENT_CONT;
       }
-      return EVENT_CONT;
+      if (is_length_known || _n_filled < size) {
+        return EVENT_CONT;
+      }
+      break;
     default:
       break;
     }
@@ -147,7 +151,8 @@ public:
 
   std::string           url;
   int64_t               size;
-  int64_t               limit; ///< How much of the data the writer gets for now.
+  int64_t               limit;                  ///< How much of the data the writer gets for now.
+  bool                  is_length_known = true; ///< Whether the cache is told the size before the data, and not by the close.
   HTTPInfo              info;
   HttpCacheKey          key;
   std::vector<CacheKey> fragments;      ///< The keys, in order.
@@ -215,13 +220,15 @@ public:
       return EVENT_CONT;
     case CACHE_EVENT_OPEN_READ:
       vc   = static_cast<CacheVConnection *>(data);
-      _vio = offset ? vc->do_io_pread(this, _object.size - offset, _buffer, offset) : vc->do_io_read(this, _object.size, _buffer);
+      _vio = offset ? vc->do_io_pread(this, _object.size - offset, _buffer, offset) :
+                      vc->do_io_read(this, reads_to_end ? INT64_MAX : _object.size, _buffer);
       return EVENT_CONT;
     case VC_EVENT_READ_READY:
       _check();
       _vio->reenable();
       return EVENT_CONT;
     case VC_EVENT_READ_COMPLETE:
+    case VC_EVENT_EOS:
       _check();
       [[fallthrough]];
     default:
@@ -238,7 +245,8 @@ public:
   int64_t           n_read       = 0;
   int               last_event   = 0;
   bool              found_writer = false;
-  int64_t           offset       = 0; ///< Where to start. Only a read from the start can be checked.
+  int64_t           offset       = 0;     ///< Where to start. Only a read from the start can be checked.
+  bool              reads_to_end = false; ///< Leave it to the cache to say where the body ends.
 
 private:
   void
