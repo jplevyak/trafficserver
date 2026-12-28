@@ -40,6 +40,7 @@ add_library(
     Stripe.cc
     StripeEngine.cc
     StripeEvacuator.cc
+    StripeInbox.cc
     StripeSM.cc
 )
 add_library(ts::inkcache ALIAS inkcache)

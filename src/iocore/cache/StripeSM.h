@@ -30,6 +30,7 @@
 #include "PreservationTable.h"
 #include "Stripe.h"
 #include "StripeEngine.h"
+#include "StripeInbox.h"
 
 #include "iocore/eventsystem/EThread.h"
 
@@ -134,6 +135,7 @@ public:
   OpenDir              open_dir;
   RamCache            *ram_cache = nullptr;
   StripeEngine         stripe_engine{this, &open_dir};
+  StripeInbox          inbox{this};
   FragmentEngine      *fragments = &stripe_engine; ///< Where the fragments of objects are read from.
   DLL<EvacuationBlock> lookaside[LOOKASIDE_SIZE];
   StripeEvacuator     *doc_evacuator = nullptr; ///< For the fragment that is being read so that it can be moved.
@@ -365,8 +367,10 @@ inline Presence
 StripeSM::find_entry(const CacheKey *key, Dir *entry) const
 {
   std::atomic<uint32_t> const &version = directory.versions[key->slice32(0) % directory.segments].value;
-  uint32_t const               before  = version.load(std::memory_order_acquire);
-  if ((before & 1) != 0) {
+  // First, so that a change that is no longer in the inbox is seen in the directory.
+  bool const     may_change = this->inbox.may_change(*key);
+  uint32_t const before     = version.load(std::memory_order_acquire);
+  if (may_change || (before & 1) != 0) {
     return Presence::UNKNOWN;
   }
   Presence found = directory.find_first(key, entry);

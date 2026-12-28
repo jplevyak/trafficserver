@@ -726,6 +726,8 @@ StripeSM::aggWriteDone(int event, Event *e)
     eventProcessor.schedule_in(this, HRTIME_MSECONDS(cache_config_mutex_retry_delay));
     return EVENT_CONT;
   }
+  // If the write failed then the entries for it are removed below, so they have to be there.
+  this->inbox.make_changes(this);
   if (io.ok()) {
     directory.header->last_write_pos  = directory.header->write_pos;
     directory.header->write_pos      += io.aiocb.aio_nbytes;
@@ -798,6 +800,7 @@ StripeSM::aggWrite(int event, void *data)
   StripeWrite                                *c;
 
   cancel_trigger();
+  this->inbox.make_changes(this);
 
 Lagain:
   this->aggregate_pending_writes(tocall);
@@ -1247,6 +1250,7 @@ StripeSM::shutdown(EThread *shutdown_thread)
 {
   // Never released, so no writer can add Dir entries after this sync.
   MUTEX_TAKE_LOCK(this->mutex, shutdown_thread);
+  this->inbox.make_changes(this);
 
   if (DISK_BAD(this->disk)) {
     Dbg(dbg_ctl_cache_dir_sync, "Dir %s: bad disk -- invalidating shm copy for disk recovery", this->hash_text.get());

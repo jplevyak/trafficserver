@@ -122,6 +122,12 @@ public:
   static FragmentRef ref_to(Dir const &dir);
   static Dir         entry_of(FragmentRef ref);
 
+  /** Make a change to the directory. Its refs are current, and the caller has the stripe lock.
+
+      @return Whether the old entry was there, if one is to be replaced or removed.
+   */
+  bool make_change(FragmentChange const &change);
+
 private:
   class Load;
   class Walk;

@@ -293,6 +293,8 @@ StripeEngine::tell_moved(CacheKey const &key, Dir const &from, Dir const &to)
   if (_listener) {
     _listener->head_moved(key, ref_to(from), ref_to(to));
   }
+  // After the listener, so that a change that is left meanwhile has the new ref either from that or from here.
+  _stripe->inbox.head_moved(ref_to(from), ref_to(to));
 }
 
 Dir
@@ -947,30 +949,47 @@ StripeEngine::store(FragmentWrite &write)
   return true;
 }
 
+bool
+StripeEngine::make_change(FragmentChange const &change)
+{
+  Directory &directory = _stripe->directory;
+  Dir const  dir       = entry_of(change.ref);
+  Dir const  old_dir   = entry_of(change.old);
+  if (!change.ref) {
+    return directory.remove(&change.key, _stripe, &old_dir) != 0;
+  }
+  if (change.old) {
+    return directory.overwrite(&change.key, _stripe, &dir, &old_dir, change.needs_old) != 0;
+  }
+  if (_stripe->dir_valid(&dir)) {
+    directory.insert(&change.key, _stripe, &dir);
+  }
+  return true;
+}
+
 PublishStatus
 StripeEngine::publish(CacheKey const &object_key, std::initializer_list<FragmentChange> changes)
 {
   STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
   if (!lock.is_locked()) {
-    return PublishStatus::BUSY;
+    if (changes.begin()->needs_old) {
+      return PublishStatus::BUSY; // Only the directory can tell whether it is there.
+    }
+    count_stripe_lock_contention(_stripe);
+    _stripe->inbox.leave(object_key, changes, _listener);
+    return PublishStatus::DONE;
   }
   ink_assert(_stripe->is_position_published());
-  // Nothing is moved while this has the lock.
-  auto const entry_now = [&](FragmentRef ref) { return entry_of(_listener && ref ? _listener->current(object_key, ref) : ref); };
-  Directory &directory = _stripe->directory;
-  for (FragmentChange const &change : changes) {
-    ink_assert(!change.needs_old || &change == changes.begin());
-    Dir const dir      = entry_now(change.ref);
-    Dir const old_dir  = entry_now(change.old);
-    bool      is_there = true;
-    if (!change.ref) {
-      is_there = directory.remove(&change.key, _stripe, &old_dir) != 0;
-    } else if (change.old) {
-      is_there = directory.overwrite(&change.key, _stripe, &dir, &old_dir, change.needs_old) != 0;
-    } else if (_stripe->dir_valid(&dir)) {
-      directory.insert(&change.key, _stripe, &dir);
+  for (FragmentChange const &asked : changes) {
+    ink_assert(!asked.needs_old || &asked == changes.begin());
+    FragmentChange change = asked;
+    // Nothing is moved while this has the lock.
+    for (FragmentRef *ref : {&change.ref, &change.old}) {
+      if (_listener && *ref) {
+        *ref = _listener->current(object_key, *ref);
+      }
     }
-    if (change.needs_old && !is_there) {
+    if (!this->make_change(change) && change.needs_old) {
       return PublishStatus::REFUSED;
     }
   }

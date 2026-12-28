@@ -27,10 +27,13 @@
 
 #include "../P_CacheInternal.h"
 
+#include <catch2/generators/catch_generators.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Required by main.h
@@ -48,8 +51,9 @@ struct TestStripe {
   TestStripe()
   {
     for (CacheStatsBlock *rsb : {&cache_rsb, &vol.vol_rsb}) {
-      rsb->direntries_used     = ts::Metrics::Gauge::createPtr("unit_test.direntries.used");
-      rsb->directory_collision = ts::Metrics::Counter::createPtr("unit_test.directory_collision");
+      rsb->direntries_used        = ts::Metrics::Gauge::createPtr("unit_test.direntries.used");
+      rsb->directory_collision    = ts::Metrics::Counter::createPtr("unit_test.directory_collision");
+      rsb->stripe_lock_contention = ts::Metrics::Counter::createPtr("unit_test.stripe.lock_contention");
     }
     sm.cache_vol = &vol;
     sm.clear_dir();
@@ -114,6 +118,35 @@ is_absent(StripeSM const &stripe, CacheKey const &key)
   return look_up(stripe, key, &found) == Presence::ABSENT;
 }
 
+/// A stripe that is never freed, as it can still look at its inbox after a test that has left something there.
+TestStripe &
+kept_stripe()
+{
+  static std::vector<TestStripe *> &all = *new std::vector<TestStripe *>;
+  return *all.emplace_back(new TestStripe);
+}
+
+/// The entry as the directory has it for @a key.
+Dir
+tagged(Dir entry, CacheKey const &key)
+{
+  dir_set_tag(&entry, DIR_MASK_TAG(key.slice32(2)));
+  return entry;
+}
+
+/// Where what is found by @a key is. The caller has the stripe lock.
+std::vector<int64_t>
+entries_of(StripeSM &stripe, CacheKey const &key)
+{
+  std::vector<int64_t> offsets;
+  Dir                  entry;
+  Dir const           *last = nullptr;
+  while (stripe.directory.probe(&key, &stripe, &entry, &last)) {
+    offsets.push_back(dir_offset(&entry));
+  }
+  return offsets;
+}
+
 /// Something that can have an object open for writing.
 class Writer
 {
@@ -121,13 +154,14 @@ public:
   Writer(StripeSM &stripe, CacheKey const &key) : _stripe(stripe)
   {
     _vc.stripe    = &stripe;
-    _vc.mutex     = stripe.mutex;
+    _vc.mutex     = new_ProxyMutex();
     _vc.first_key = key;
   }
 
   void
   open()
   {
+    SCOPED_MUTEX_LOCK(own_lock, _vc.mutex, this_ethread());
     OpenDir::Lock lock{_stripe.open_dir, _vc.first_key};
     ink_release_assert(_stripe.open_dir.open_write(&_vc, true, 10));
   }
@@ -135,6 +169,7 @@ public:
   void
   close()
   {
+    SCOPED_MUTEX_LOCK(own_lock, _vc.mutex, this_ethread());
     _stripe.close_write(&_vc);
   }
 
@@ -273,13 +308,7 @@ TEST_CASE("A writer replaces the head that it read, whatever has become of that"
 
   auto const entries_of = [&](CacheKey const &k) {
     SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
-    std::vector<int64_t> offsets;
-    Dir                  entry;
-    Dir const           *last = nullptr;
-    while (dir.probe(&k, &sm, &entry, &last)) {
-      offsets.push_back(dir_offset(&entry));
-    }
-    return offsets;
+    return ::entries_of(sm, k);
   };
   auto const change = [&](auto f) {
     SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
@@ -341,18 +370,215 @@ TEST_CASE("A writer replaces the head that it read, whatever has become of that"
     }) == PublishStatus::REFUSED);
   }
 
-  SECTION("the stripe is busy")
+  writer.close();
+}
+
+constexpr bool IS_MOVED     = true; ///< The old head is moved after the change was made.
+constexpr bool IS_NOT_MOVED = false;
+
+struct BusyCase {
+  char const          *description;  ///< What the case exercises.
+  bool                 needs_old;    ///< Whether the change is only to be made if the old head is there.
+  bool                 is_moved;     ///< Whether that is moved before anyone looks.
+  PublishStatus        status;       ///< The answer while another thread has the stripe lock.
+  std::vector<int64_t> head_offsets; ///< What is found by the key of the object after that.
+  std::vector<int64_t> body_offsets; ///< What is found by the key of the body that was in the old head.
+};
+
+TEST_CASE("A change that is made while the stripe is busy counts at once")
+{
+  constexpr bool NEEDS_OLD = true;
+  constexpr bool TAKES_ANY = false;
+
+  auto const test = GENERATE(values<BusyCase>({
+    {"it is there",                TAKES_ANY, IS_NOT_MOVED, PublishStatus::DONE, {3}, {1}},
+    {"it is moved after that",     TAKES_ANY, IS_MOVED,     PublishStatus::DONE, {3}, {2}},
+    {"it has to be there",         NEEDS_OLD, IS_NOT_MOVED, PublishStatus::BUSY, {1}, {} },
+    {"it has to be, and is moved", NEEDS_OLD, IS_MOVED,     PublishStatus::BUSY, {2}, {} },
+  }));
+  CAPTURE(test.description);
+
+  TestStripe       &stripe = kept_stripe();
+  StripeSM         &sm     = stripe.sm;
+  CacheKey const    key    = key_for(stripe, 3, 0x123, 7);
+  CacheKey const    body   = key_for(stripe, 4, 0x124, 7);
+  Dir const         old_entry{stripe.entry(1)}, moved_entry{stripe.entry(2)}, new_entry{stripe.entry(3)};
+  FragmentRef const old_head = StripeEngine::ref_to(old_entry), new_head = StripeEngine::ref_to(new_entry);
+  Writer            writer{sm, key};
+  Dir               found;
+
+  {
+    SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+    sm.directory.insert(&key, &sm, &old_entry);
+  }
+  writer.open();
+  // The stripe is not to look at its inbox before this test does.
+  int const delay = std::exchange(cache_config_mutex_retry_delay, 1000);
   {
     StripeLockHolder holder(sm.mutex.get());
     REQUIRE(holder.held());
-    CHECK(fragments.publish(key, {
-                                   {key, new_head, old_head}
-    }) == PublishStatus::BUSY);
-    holder.release();
-    CHECK(entries_of(key) == Offsets{1});
+    CHECK(sm.fragments->publish(key, {
+                                       {key, new_head, old_head, test.needs_old},
+                                       {body, old_head}
+    }) == test.status);
+    cache_config_mutex_retry_delay = delay;
+    // The writer is free to go, and then nothing but the entry leads to the object.
+    writer.close();
+    if (test.status == PublishStatus::DONE) {
+      CHECK(look_up(sm, key, &found) == Presence::UNKNOWN);
+      CHECK(look_up(sm, body, &found) == Presence::UNKNOWN);
+    } else {
+      CHECK(look_up(sm, key, &found) == Presence::FOUND);
+      CHECK(look_up(sm, body, &found) == Presence::ABSENT);
+    }
+  }
+  if (test.is_moved) {
+    // As evacuation does, with a lock that does not make the change first.
+    SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+    REQUIRE(sm.directory.overwrite(&key, &sm, &moved_entry, &old_entry));
+    sm.stripe_engine.tell_moved(key, old_entry, moved_entry);
+  }
+  {
+    SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+    sm.inbox.make_changes(&sm);
+    CHECK(entries_of(sm, key) == test.head_offsets);
+    CHECK(entries_of(sm, body) == test.body_offsets);
+  }
+  REQUIRE(look_up(sm, key, &found) == Presence::FOUND);
+  CHECK(dir_offset(&found) == test.head_offsets.front());
+}
+
+TEST_CASE("A change that waits for the lock is made though nobody else uses the stripe")
+{
+  TestStripe    &stripe = kept_stripe();
+  StripeSM      &sm     = stripe.sm;
+  CacheKey const key    = key_for(stripe, 3, 0x123, 7);
+  Dir            found;
+  {
+    StripeLockHolder holder(sm.mutex.get());
+    REQUIRE(holder.held());
+    REQUIRE(sm.fragments->publish(key, {
+                                         {key, StripeEngine::ref_to(stripe.entry(3))}
+    }) == PublishStatus::DONE);
+    // Long enough for the stripe to look, and find that it cannot.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(sm.inbox.may_change(key));
+  }
+  for (int i = 0; i < 1000 && sm.inbox.may_change(key); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  REQUIRE(look_up(sm, key, &found) == Presence::FOUND);
+  CHECK(dir_offset(&found) == 3);
+}
+
+// Each thread replaces the head of its own object, while another moves them all and keeps the lock busy.
+TEST_CASE("A writer finds its own change and nothing else, whoever makes it")
+{
+  constexpr int      WRITERS  = 4;
+  constexpr int64_t  VERSIONS = 500; ///< Each has two places, and is moved from the first to the second.
+  constexpr uint32_t TAG      = 0x100;
+  constexpr auto     DURATION = std::chrono::seconds(2);
+
+  TestStripe &stripe = kept_stripe();
+  StripeSM   &sm     = stripe.sm;
+  {
+    SCOPED_MUTEX_LOCK(lock, sm.mutex, this_ethread());
+    sm.directory.header->agg_pos = sm.directory.header->write_pos += 2 * (VERSIONS + 1) * CACHE_BLOCK_SIZE;
+    sm.publish_position();
+  }
+  std::atomic<bool>    is_done{false};
+  std::atomic<int64_t> n_wrong{0}, n_left{0}, n_checked{0}, n_moved{0};
+  auto const           place_of   = [](int64_t version) { return 1 + 2 * (version % VERSIONS); };
+  auto const           is_version = [&](Dir const &entry, int64_t version) {
+    return dir_offset(&entry) == place_of(version) || dir_offset(&entry) == place_of(version) + 1;
+  };
+
+  std::vector<std::thread> threads;
+  threads.reserve(WRITERS + 1);
+  for (int i = 0; i < WRITERS; ++i) {
+    threads.emplace_back([&, key = key_for(stripe, i % 2, TAG + i, i)] {
+      auto thread = std::make_unique<EThread>();
+      thread->set_specific();
+      Writer     writer{sm, key};
+      auto const heads = [&] {
+        while (true) {
+          STRIPE_TRY_LOCK(lock, &sm, thread.get());
+          if (lock.is_locked()) {
+            std::vector<Dir> found;
+            Dir              entry;
+            Dir const       *last = nullptr;
+            while (sm.directory.probe(&key, &sm, &entry, &last)) {
+              found.push_back(entry);
+            }
+            return found;
+          }
+          std::this_thread::yield();
+        }
+      };
+      for (int64_t version = 0; !is_done; ++version) {
+        // From here on it is told if the head is moved, so only now does it read that.
+        writer.open();
+        std::vector<Dir> const before = heads();
+        FragmentRef const      old    = before.empty() ? FragmentRef{} : StripeEngine::ref_to(before.front());
+        FragmentRef const      ref    = StripeEngine::ref_to(tagged(stripe.entry(place_of(version)), key));
+        if (sm.fragments->publish(key, {
+                                         {key, ref, old}
+        }) != PublishStatus::DONE) {
+          ++n_wrong;
+        }
+        n_left += sm.inbox.may_change(key);
+        if (version % 2) {
+          writer.close(); // A move that comes later has to be seen to without it.
+        }
+        Dir            found;
+        Presence const presence = sm.find_entry(&key, &found);
+        if (presence == Presence::ABSENT || (presence == Presence::FOUND && !is_version(found, version))) {
+          ++n_wrong;
+        }
+        std::vector<Dir> const after = heads();
+        if (after.size() != 1 || !is_version(after.front(), version)) {
+          ++n_wrong;
+        }
+        ++n_checked;
+        if (version % 2 == 0) {
+          writer.close();
+        }
+      }
+    });
+  }
+  threads.emplace_back([&] {
+    auto thread = std::make_unique<EThread>();
+    thread->set_specific();
+    while (!is_done) {
+      {
+        SCOPED_MUTEX_LOCK(lock, sm.mutex, thread.get());
+        for (int i = 0; i < WRITERS; ++i) {
+          CacheKey const key = key_for(stripe, i % 2, TAG + i, i);
+          Dir            entry;
+          Dir const     *last = nullptr;
+          if (sm.directory.probe(&key, &sm, &entry, &last) && dir_offset(&entry) % 2 == 1) {
+            Dir const to = tagged(stripe.entry(dir_offset(&entry) + 1), key);
+            sm.directory.overwrite(&key, &sm, &to, &entry);
+            sm.stripe_engine.tell_moved(key, entry, to);
+            ++n_moved;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+  });
+  std::this_thread::sleep_for(DURATION);
+  is_done = true;
+  for (std::thread &t : threads) {
+    t.join();
   }
 
-  writer.close();
+  CAPTURE(n_checked.load(), n_left.load(), n_moved.load());
+  CHECK(n_wrong == 0);
+  // It is only a test of this if that has happened.
+  CHECK(n_left > 0);
+  CHECK(n_moved > 0);
 }
 
 // Readers never hold the lock here, and the writer only changes the few buckets that they read.

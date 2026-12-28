@@ -77,10 +77,25 @@ public:
 #ifdef DEBUG
         location, ahandler,
 #endif
-        s->mutex.get(), t)
+        s->mutex.get(), t),
+      _stripe(s)
   {
     ink_assert(!OpenDir::Lock::is_held);
+    if (this->is_locked()) {
+      s->inbox.make_changes(s);
+    }
   }
+
+  /// Makes the changes that others left while this had the lock, rather than leave that to the next that has it.
+  ~StripeTryLock()
+  {
+    if (this->is_locked()) {
+      _stripe->inbox.make_changes(_stripe);
+    }
+  }
+
+private:
+  StripeSM *_stripe;
 };
 
 #ifdef DEBUG
