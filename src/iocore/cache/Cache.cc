@@ -42,6 +42,7 @@
 #include "tscore/InkErrno.h"
 #include "tscore/Layout.h"
 
+#include <algorithm>
 #include <atomic>
 #include <unordered_set>
 #include <fstream>
@@ -787,6 +788,38 @@ Lfailure:
 // CacheVConnection
 CacheVConnection::CacheVConnection() : VConnection(nullptr) {}
 
+/** Find the shard for an object in the volumes of a remap rule, or in the default ones.
+
+    The hash tables of these are not made again when a disk or an engine fails, as those of the host table are. So the objects of
+    what has failed are spread over what is left of the volumes here.
+
+    @param[in] record Has the volumes, or is @c nullptr if there are none.
+    @param[in] bucket Of the object, in the hash table.
+    @return @c nullptr if all of the volumes have failed, so that the object has to go elsewhere.
+ */
+static CacheShard *
+working_shard(CacheHostRecord const *record, uint32_t bucket)
+{
+  if (!record || !record->vol_hash_table) {
+    return nullptr;
+  }
+  auto const  works = [](CacheShard const *each) { return !each->fragments->has_failed(); };
+  CacheShard *shard = record->shards[record->vol_hash_table[bucket]];
+  if (works(shard)) {
+    return shard;
+  }
+
+  auto const end     = record->shards + record->num_vols;
+  auto const n_works = std::count_if(record->shards, end, works);
+  if (n_works == 0) {
+    return nullptr;
+  }
+  auto n_to_skip = bucket % n_works;
+  // Another can fail meanwhile, and then this finds nothing.
+  auto const spot = std::find_if(record->shards, end, [&](CacheShard const *each) { return works(each) && n_to_skip-- == 0; });
+  return spot == end ? nullptr : *spot;
+}
+
 // if generic_host_rec.shards == nullptr, what do we do???
 CacheShard *
 Cache::key_to_shard(const CacheKey *key, std::string_view hostname, const CacheHostRecord *volume_host_rec) const
@@ -799,17 +832,8 @@ Cache::key_to_shard(const CacheKey *key, std::string_view hostname, const CacheH
   CacheShard            *selected_shard  = nullptr;
   bool                   remap_selection = false;
 
-  // Only the tables of the host table are made again when something fails, so the others can lead to what has.
-  auto const shard_in = [h](CacheHostRecord const *record) -> CacheShard * {
-    if (!record || !record->vol_hash_table) {
-      return nullptr;
-    }
-    CacheShard *shard = record->shards[record->vol_hash_table[h]];
-    return shard->fragments->has_failed() ? nullptr : shard;
-  };
-
   // Priority 1: @volume directive (highest priority)
-  if (selected_shard = shard_in(volume_host_rec); selected_shard) {
+  if (selected_shard = working_shard(volume_host_rec, h); selected_shard) {
     remap_selection = true;
     Dbg(dbg_ctl_cache_hosting, "@volume directive: using volume hash table for shard selection");
   }
@@ -830,7 +854,7 @@ Cache::key_to_shard(const CacheKey *key, std::string_view hostname, const CacheH
 
   // Priority 3: Global default volumes from proxy.config.cache.default_volumes
   if (!selected_shard) {
-    if (selected_shard = shard_in(default_volumes_host_rec); selected_shard) {
+    if (selected_shard = working_shard(default_volumes_host_rec, h); selected_shard) {
       Dbg(dbg_ctl_cache_hosting, "Using default_volumes for shard selection");
     }
   }

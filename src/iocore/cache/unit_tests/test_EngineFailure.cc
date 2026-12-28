@@ -135,7 +135,7 @@ private:
       }
       CHECK(_total(1) == 512 * MB - _engines[0][0]->capacity());
       CHECK(volumes_used() == std::set{1, 2});
-      CHECK(volumes_used(_rule.get()).contains(1));
+      CHECK(volumes_used(_rule.get()) == std::set{1});
       _break(1, _engines[0].size());
       break;
     case 2:
