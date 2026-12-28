@@ -292,6 +292,7 @@ new_engine(CacheVol const &cp)
       .size         = size,
       .average_size = cp.avg_obj_size > 0 ? cp.avg_obj_size : cache_config_min_average_object_size,
       .target_size  = static_cast<uint32_t>(std::max(cp.fragment_size, 0)),
+      .on_failure   = CacheProcessor::engine_failed,
     });
   }
 #endif
@@ -784,9 +785,17 @@ Cache::key_to_shard(const CacheKey *key, std::string_view hostname, const CacheH
   CacheShard            *selected_shard  = nullptr;
   bool                   remap_selection = false;
 
+  // Only the tables of the host table are made again when something fails, so the others can lead to what has.
+  auto const shard_in = [h](CacheHostRecord const *record) -> CacheShard * {
+    if (!record || !record->vol_hash_table) {
+      return nullptr;
+    }
+    CacheShard *shard = record->shards[record->vol_hash_table[h]];
+    return shard->fragments->has_failed() ? nullptr : shard;
+  };
+
   // Priority 1: @volume directive (highest priority)
-  if (volume_host_rec && volume_host_rec->vol_hash_table) {
-    selected_shard  = volume_host_rec->shards[volume_host_rec->vol_hash_table[h]];
+  if (selected_shard = shard_in(volume_host_rec); selected_shard) {
     remap_selection = true;
     Dbg(dbg_ctl_cache_hosting, "@volume directive: using volume hash table for shard selection");
   }
@@ -806,9 +815,10 @@ Cache::key_to_shard(const CacheKey *key, std::string_view hostname, const CacheH
   }
 
   // Priority 3: Global default volumes from proxy.config.cache.default_volumes
-  if (!selected_shard && default_volumes_host_rec && default_volumes_host_rec->vol_hash_table) {
-    selected_shard = default_volumes_host_rec->shards[default_volumes_host_rec->vol_hash_table[h]];
-    Dbg(dbg_ctl_cache_hosting, "Using default_volumes for shard selection");
+  if (!selected_shard) {
+    if (selected_shard = shard_in(default_volumes_host_rec); selected_shard) {
+      Dbg(dbg_ctl_cache_hosting, "Using default_volumes for shard selection");
+    }
   }
 
   // Priority 4: Generic/default volume selection (fallback)

@@ -26,6 +26,8 @@
 #include "FragmentEngine.h"
 #include "P_CacheDir.h"
 
+#include <atomic>
+
 struct CacheVC;
 struct CacheVol;
 class RamCache;
@@ -62,9 +64,10 @@ struct CacheShard {
 
   OpenDir         open_dir;            ///< The objects that are being written.
   FragmentEngine *fragments = nullptr; ///< Where they are stored.
-  RamCache   *ram_cache = nullptr; ///< For @c fragments, which it may be used by. It is empty until it is known how large it is.
-  CryptoHash  hash_id;             ///< Decides which objects it has. It has to be the same after a restart.
-  CacheVol   *cache_vol = nullptr; ///< What this is part of, for its statistics.
-  char const *disk_path;
-  int         fd; ///< Only tells the disks apart, for the probes.
+  RamCache  *ram_cache = nullptr; ///< For @c fragments, which it may be used by. It is empty until it is known how large it is.
+  CryptoHash hash_id;             ///< Decides which objects it has. It has to be the same after a restart.
+  CacheVol  *cache_vol = nullptr; ///< What this is part of, for its statistics.
+  std::atomic<bool> is_offline{false}; ///< Whether the volume goes on without this, as its engine has failed.
+  char const       *disk_path;
+  int               fd; ///< Only tells the disks apart, for the probes.
 };

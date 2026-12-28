@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,9 @@ public:
     int64_t     size         = 0; ///< In bytes, which an existing database does not change.
     int         average_size = 0; ///< Of an object, for how large an index a new database gets.
     uint32_t    target_size  = 0; ///< Of a fragment, or 0 to use the setting for all.
+
+    /// Is called once if it breaks after it was opened, by a thread of the database.
+    std::function<void()> on_failure{};
   };
 
   /// This opens the database, which can take a while after a crash. If it cannot be opened then the engine has failed.

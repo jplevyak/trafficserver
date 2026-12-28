@@ -134,6 +134,13 @@ struct CacheProcessor : public Processor {
   */
   bool mark_storage_offline(CacheDisk *d, bool admin = false);
 
+  /** Tell that the engine of a volume that is not on the disks has failed, after it was opened.
+
+      What that had is lost, and its objects go elsewhere from now on. This can be called from any thread, and does not wait for
+      that to happen.
+  */
+  static void engine_failed();
+
   /** Find the storage for a @a path.
       If @a len is 0 then @a path is presumed null terminated.
       @return @c nullptr if the path does not match any defined storage.

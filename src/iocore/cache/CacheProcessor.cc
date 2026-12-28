@@ -156,7 +156,10 @@ CachePeriodicMetricsUpdate()
     }
     int64_t used = 0;
     for (int i = 0; i < cp->num_vols; ++i) {
-      used += cp->shards[i]->fragments->bytes_used();
+      // What has failed is not in the total either.
+      if (!cp->shards[i]->fragments->has_failed()) {
+        used += cp->shards[i]->fragments->bytes_used();
+      }
     }
     ts::Metrics::Gauge::store(cp->vol_rsb.bytes_used, used);
     total_sum += used;
@@ -516,6 +519,28 @@ CacheProcessor::remove(Continuation *cont, const HttpCacheKey *key, CacheFragTyp
   return do_remove(cont, {key->hash, frag_type, key->hostname});
 }
 
+/// Stop the use of the cache if a failure has left nothing for it to store to.
+static void
+disable_unusable_cache(bool has_storage)
+{
+  if (!has_storage) {
+    Warning("All storage devices offline, cache disabled");
+    CacheProcessor::cache_ready = 0;
+  } else { // check cache types specifically
+    if (theCache) {
+      ReplaceablePtr<CacheHostTable>::ScopedReader hosttable(&theCache->hosttable);
+      if (!hosttable->getGenHostRec()->vol_hash_table) {
+        unsigned int caches_ready    = 0;
+        caches_ready                 = caches_ready | (1 << CACHE_FRAG_TYPE_HTTP);
+        caches_ready                 = caches_ready | (1 << CACHE_FRAG_TYPE_NONE);
+        caches_ready                 = ~caches_ready;
+        CacheProcessor::cache_ready &= caches_ready;
+        Warning("all volumes for http cache are corrupt, http cache disabled");
+      }
+    }
+  }
+}
+
 /** Set the state of a disk programmatically.
  */
 bool
@@ -562,22 +587,7 @@ CacheProcessor::mark_storage_offline(CacheDisk *d,    ///< Target disk
   }
 
   zret = this->has_online_storage();
-  if (!zret) {
-    Warning("All storage devices offline, cache disabled");
-    CacheProcessor::cache_ready = 0;
-  } else { // check cache types specifically
-    if (theCache) {
-      ReplaceablePtr<CacheHostTable>::ScopedReader hosttable(&theCache->hosttable);
-      if (!hosttable->getGenHostRec()->vol_hash_table) {
-        unsigned int caches_ready    = 0;
-        caches_ready                 = caches_ready | (1 << CACHE_FRAG_TYPE_HTTP);
-        caches_ready                 = caches_ready | (1 << CACHE_FRAG_TYPE_NONE);
-        caches_ready                 = ~caches_ready;
-        CacheProcessor::cache_ready &= caches_ready;
-        Warning("all volumes for http cache are corrupt, http cache disabled");
-      }
-    }
-  }
+  disable_unusable_cache(zret);
 
   if (cache_config_persist_bad_disks) {
     known_bad_disks.insert(d->path);
@@ -585,6 +595,52 @@ CacheProcessor::mark_storage_offline(CacheDisk *d,    ///< Target disk
   }
 
   return zret;
+}
+
+/** Have the volumes go on without the parts whose engines have failed.
+
+    Disks are dealt with by CacheProcessor::mark_storage_offline().
+ */
+static void
+take_failed_engines_offline()
+{
+  int n_failed = 0;
+  for (CacheVol *cp = cp_list.head; cp; cp = cp->link.next) {
+    for (int i = 0; cp->engine != EngineType::STRIPE && cp->shards && i < cp->num_vols; ++i) {
+      CacheShard *shard = cp->shards[i];
+      if (!shard->fragments->has_failed() || shard->is_offline.exchange(true)) {
+        continue;
+      }
+      ++n_failed;
+      Warning("volume %d: %s has failed and is not used any more", cp->vol_number, shard->disk_path);
+      ts::Metrics::Gauge::decrement(cp->vol_rsb.bytes_total, shard->fragments->capacity());
+      ts::Metrics::Gauge::decrement(cache_rsb.bytes_total, shard->fragments->capacity());
+    }
+  }
+  if (n_failed > 0) {
+    rebuild_host_table(theCache);
+    disable_unusable_cache(cacheProcessor.has_online_storage());
+  }
+}
+
+void
+CacheProcessor::engine_failed()
+{
+  struct Handler : public Continuation {
+    Handler() : Continuation(nullptr) { SET_HANDLER(&Handler::handle); }
+
+    int
+    handle(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+    {
+      // Once it is initialized this is called again.
+      if (CacheProcessor::initialized == CacheInitState::INITIALIZED) {
+        take_failed_engines_offline();
+      }
+      delete this;
+      return EVENT_DONE;
+    }
+  };
+  eventProcessor.schedule_imm(new Handler);
 }
 
 void
@@ -770,8 +826,19 @@ CacheProcessor::find_by_path(std::string_view path)
 bool
 CacheProcessor::has_online_storage() const
 {
-  return std::any_of(gdisks.begin(), gdisks.end(), [](auto &disk) { return !DISK_BAD(disk) && disk->online; }) ||
-         has_volume_without_disks();
+  if (std::any_of(gdisks.begin(), gdisks.end(), [](auto &disk) { return !DISK_BAD(disk) && disk->online; })) {
+    return true;
+  }
+  if (!theCache) {
+    return has_volume_without_disks(); // They are yet to be made.
+  }
+  for (CacheVol const *cp = cp_list.head; cp; cp = cp->link.next) {
+    if (cp->engine != EngineType::STRIPE && cp->shards &&
+        std::any_of(cp->shards, cp->shards + cp->num_vols, [](CacheShard *shard) { return !shard->fragments->has_failed(); })) {
+      return true;
+    }
+  }
+  return false;
 }
 
 CacheInitState
@@ -1775,6 +1842,9 @@ CacheProcessor::cacheInitialized()
     CacheProcessor::initialized = CacheInitState::INITIALIZED;
     CacheProcessor::cache_ready = caches_ready;
     Note("cache enabled");
+    if (has_volume_without_disks()) {
+      CacheProcessor::engine_failed(); // For one that did so meanwhile.
+    }
   } else {
     CacheProcessor::initialized = CacheInitState::FAILED;
     Note("cache disabled");

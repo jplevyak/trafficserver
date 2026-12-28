@@ -319,7 +319,10 @@ public:
   /// How many bytes of that are used, as far as that takes no time to tell.
   virtual int64_t bytes_used() const = 0;
 
-  /// Whether what it stores to is broken, so that objects have to go elsewhere.
+  /** Whether what it stores to is broken, so that objects have to go elsewhere.
+
+      Once it is, it stays so. An engine that breaks later has to call CacheProcessor::engine_failed().
+   */
   virtual bool has_failed() const = 0;
 
   /// Save what is to be there after a restart. Others can go on to call this, but what they change can be lost.

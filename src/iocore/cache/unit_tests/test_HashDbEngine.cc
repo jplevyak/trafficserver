@@ -30,12 +30,15 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <csignal>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <sys/resource.h>
 #include <unistd.h>
 
 // Required by main.h
@@ -56,9 +59,10 @@ public:
   ~TempPath() { _remove(); }
 
   std::unique_ptr<HashDbEngine>
-  open() const
+  open(std::function<void()> on_failure = {}) const
   {
-    return std::make_unique<HashDbEngine>(HashDbEngine::Options{.path = _path.string(), .size = DB_SIZE, .average_size = 8000});
+    return std::make_unique<HashDbEngine>(
+      HashDbEngine::Options{.path = _path.string(), .size = DB_SIZE, .average_size = 8000, .on_failure = std::move(on_failure)});
   }
 
 private:
@@ -293,6 +297,79 @@ TEST_CASE("A database that cannot be opened is a failed engine", "[cache][hashdb
   };
   CHECK(engine.has_failed());
   CHECK(get(engine, make_key(1)) == 0);
+}
+
+/// While this exists, writes past the start of any file fail.
+class FailingWrites
+{
+public:
+  FailingWrites()
+  {
+    _handler = std::signal(SIGXFSZ, SIG_IGN);
+    getrlimit(RLIMIT_FSIZE, &_limit);
+    rlimit const limit{.rlim_cur = 4096, .rlim_max = _limit.rlim_max};
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+  }
+  ~FailingWrites()
+  {
+    setrlimit(RLIMIT_FSIZE, &_limit);
+    std::signal(SIGXFSZ, _handler);
+  }
+
+private:
+  rlimit _limit{};
+  void (*_handler)(int);
+};
+
+TEST_CASE("A database that cannot be written has nothing any more", "[cache][hashdb]")
+{
+  TempPath         path;
+  std::atomic<int> n_failures{0};
+  auto             engine = path.open([&n_failures] { ++n_failures; });
+  CacheKey const   key = make_key(0), replaced = make_key(1);
+  for (CacheKey const &each : {key, replaced}) {
+    REQUIRE(publish(*engine, {
+                               {.key = each, .ref = store(*engine, each, each, 'a')}
+    }) == PublishStatus::DONE);
+  }
+  engine = nullptr;
+  engine = path.open([&n_failures] { ++n_failures; });
+  CHECK(get(*engine, key) == 'a');
+  CHECK(n_failures == 0);
+
+  {
+    FailingWrites const failing;
+    REQUIRE(publish(*engine, {
+                               {.key = replaced, .ref = store(*engine, replaced, replaced, 'b')}
+    }) == PublishStatus::DONE);
+    // The database notices when it writes its buffer.
+    for (uint64_t i = 2; !engine->has_failed(); ++i) {
+      REQUIRE(i < 20000);
+      CacheKey const filler = make_key(i);
+      FragmentWrite  write;
+      write.object_key = write.key = filler;
+      write.kind                   = FragmentKind::BODY;
+      write.data                   = make_ptr(new_IOBufferBlock());
+      write.data->alloc(BUFFER_SIZE_INDEX_FOR_XMALLOC_SIZE(DATA_SIZE));
+      write.data->fill(DATA_SIZE);
+      write.data_size = write.object_size = DATA_SIZE;
+      REQUIRE(engine->store(write));
+      if (write.status == StoreStatus::STORED) {
+        publish(*engine, {
+                           {.key = filler, .ref = write.ref}
+        });
+      }
+    }
+  }
+  for (int n_polls = 0; n_failures == 0; ++n_polls) {
+    REQUIRE(n_polls < 5000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // What it still has could be what was replaced.
+  CHECK(get(*engine, replaced) != 'a');
+  CHECK(get(*engine, key) == 0);
+  engine = nullptr;
+  CHECK(n_failures == 1);
 }
 
 TEST_CASE("The cache works with fragments in a database", "[cache][hashdb]")

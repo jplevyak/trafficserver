@@ -40,7 +40,7 @@
     All of it is done at once, so readers and writers are never called. Fragments are shared with readers, who can go on with one
     that is lost meanwhile.
  */
-class MemoryEngine final : public FragmentEngine
+class MemoryEngine : public FragmentEngine
 {
 public:
   /// @param[in] capacity In bytes.

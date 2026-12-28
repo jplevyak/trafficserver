@@ -546,8 +546,8 @@ HashDbEngine::_finish(FragmentRead &read, int result, Hits const &hits, std::vec
     }
   }
   read.is_from_memory = false;
-  // What is removed after this was started can still be found.
-  if (std::find(removed.begin(), removed.end(), id) != removed.end()) {
+  // What is removed after this was started can still be found, and after a failure also what was not changed because of that.
+  if (_has_failed || std::find(removed.begin(), removed.end(), id) != removed.end()) {
     bytes = nullptr;
   }
   if (bytes) {
@@ -652,6 +652,9 @@ HashDbEngine::_write_changes(CacheKey const &key)
     // It has to be opened again after a write failed.
     if (result < 0 && !_has_failed.exchange(true)) {
       Error("writing to the hashdb database %s failed", _options.path.c_str());
+      if (_options.on_failure) {
+        _options.on_failure();
+      }
     }
 
     std::lock_guard lock{_mutex};

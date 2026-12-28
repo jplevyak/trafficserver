@@ -136,6 +136,10 @@ Without a :file:`hosting.config`, objects go to all of the volumes in proportion
 choose what is kept in memory, name the volume there or with ``@volume=`` in :file:`remap.config`. A cache without
 ``stripe`` volumes needs no spans.
 
+If writing to a ``hashdb`` database fails, a warning is logged, what is in that volume is lost, and its objects go to the other
+volumes until |TS| is restarted. This is also so for objects that are assigned to the volume. If there is no other volume then
+nothing is cached. Delete the file before the restart, as it can still have objects that were replaced or removed after that.
+
 For :code:`volumes:spans` the keys are
 
 +---------------+-------------+-------------------------------------------------------------+
