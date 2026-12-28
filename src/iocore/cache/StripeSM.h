@@ -37,6 +37,7 @@
 #include "tscore/List.h"
 
 #include <atomic>
+#include <vector>
 
 // Stripe
 #define STRIPE_MAGIC                 0xF1D0F00D
@@ -84,7 +85,7 @@ class StripeEvacuator;
   aggWrite --> evacuateDocReadDone : evac_range()
 
   note bottom of evacuateDocReadDone
-    calls aggWrite() directly
+    does what aggWrite() does
     without changing state
   end note
 
@@ -190,6 +191,16 @@ public:
       be a lot of that.
    */
   int aggWriteDone(int event, Event *e);
+
+  /// Documents that have space in the write buffer, and are to be copied there once the stripe lock is given back.
+  struct Copies {
+    Queue<StripeWrite, Continuation::Link_link> writes; ///< Have to be called after that.
+    std::vector<AggregateWriteBuffer::Move>     moves;  ///< Are in the directory already.
+  };
+
+  /// Copy the documents, and call their writers. Best done without the stripe lock.
+  void finish_copies(Copies &copies);
+
   /** Make space for what is queued in the write buffer, and write that to disk if there is enough.
 
       @param[in] event If this is @c EVENT_CALL then the write in @a data is not sent an event when it is copied.
@@ -213,14 +224,13 @@ public:
    * mutually-exclusive post-handling based on its type:
    *
    *     - sync: inserted into sync queue
-   *     - evacuator: handler invoked
-   *     - otherwise: inserted into tocall for handler to be scheduled later
+   *     - evacuator: handler invoked, and inserted into copies
+   *     - otherwise: inserted into copies for handler to be scheduled later
    *
-   * @param tocall Out parameter; a queue of writes with handlers that need to
-   *     invoked at the end of aggWrite.
+   * @param copies Out parameter; what finish_copies() has to be called for.
    * @see aggWrite
    */
-  void aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &tocall);
+  void aggregate_pending_writes(Copies &copies);
   void agg_wrap();
 
   /** Tell that a document has been copied to the space that it has in the write buffer.
@@ -229,8 +239,12 @@ public:
    */
   void finish_copy();
 
-  int evacuateWrite(StripeEvacuator *evacuator, int event, Event *e);
-  int evacuateDocReadDone(int event, Event *e);
+  /** Move the fragment that was read for @c doc_evacuator, or drop it if it need not be kept any more. Then go on with the
+      disk write that waited for it.
+
+      @param[out] copies What finish_copies() has to be called for.
+   */
+  void evacuateDocReadDone(Copies &copies);
 
   int evac_range(off_t start, off_t end, int evac_phase);
 
@@ -361,9 +375,21 @@ private:
     StripeSM *_stripe;
   };
 
+  /// Is told of the end of a disk read for an evacuator, for the same reason.
+  struct EvacuationReader : public Continuation {
+    explicit EvacuationReader(StripeSM *stripe);
+
+    int finish(int event, void *data);
+
+  private:
+    StripeSM *_stripe;
+  };
+
   WriteStarter      _write_starter{this};
   WriteFinisher     _write_finisher{this};
+  EvacuationReader  _evacuation_reader{this};
   std::atomic<int>  _unfinished_copies{0};    ///< Documents that have yet to be copied. Added to with the lock.
+  std::atomic<int>  _unfinished_moves{0};     ///< Those of them that can be found in the directory.
   std::atomic<bool> _is_write_waiting{false}; ///< Whether the last copy to finish has to start the disk write.
 
   /// Whether the write buffer can not go to disk yet. If so then _is_last_copy() is true for the one that has to see to it.
@@ -372,15 +398,16 @@ private:
   bool _is_last_copy();
   /** The part of aggWrite() that needs the stripe lock.
 
-      @param[out] tocall Gets the writers that have space, and have to be called once their documents are copied.
+      @param[out] copies What finish_copies() has to be called for.
    */
-  void _fill_and_write(Queue<StripeWrite, Continuation::Link_link> &tocall);
+  void _fill_and_write(Copies &copies);
   /// The part of aggWriteDone() that comes before the next write.
   void _finish_write();
 
-  int _agg_copy(StripeWrite *write);
-  int _copy_writer_to_aggregation(StripeWrite *write);
-  int _copy_evacuator_to_aggregation(StripeWrite *write);
+  void _queue_evacuator(StripeEvacuator *evacuator);
+  int  _agg_copy(StripeWrite *write, Copies &copies);
+  int  _copy_writer_to_aggregation(StripeWrite *write);
+  int  _copy_evacuator_to_aggregation(StripeWrite *write, Copies &copies);
 };
 
 // Global Data

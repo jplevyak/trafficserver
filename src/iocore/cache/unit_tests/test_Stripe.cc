@@ -34,6 +34,7 @@
 #include <cstring>
 #include <memory>
 #include <thread>
+#include <vector>
 
 // Required by main.h
 int  cache_vols           = 1;
@@ -539,6 +540,58 @@ TEST_CASE("aggWrite behavior with an evacuator")
   }
 
   delete[] source;
+}
+
+TEST_CASE("The disk write waits for a fragment that is moved, but readers do not")
+{
+  CacheDisk disk;
+  init_disk(disk);
+  StripeSM           stripe{&disk, 10, 0};
+  StripeHeaderFooter header;
+  CacheVol           cache_vol;
+  auto              *file{init_stripe_for_writing(stripe, header, cache_vol)};
+  WaitingVC          evacuator{&stripe};
+  WaitingVC          synced{&stripe}; // Makes a buffer that is not full go to disk.
+  DiskWritesGuard    guard{stripe};
+  constexpr char     DATA[] = "yay";
+
+  StripeWrite write;
+  write.evacuator = &evacuator;
+  write.copy      = new_IOBufferData(BUFFER_SIZE_INDEX_1K);
+  Doc *doc        = new (write.copy->data()) Doc{};
+  doc->magic      = DOC_MAGIC;
+  doc->len        = sizeof(Doc) + sizeof(DATA);
+  doc->total_len  = sizeof(DATA);
+  std::memcpy(write.copy->data() + sizeof(Doc), DATA, sizeof(DATA));
+  write.size = stripe.round_to_approx_size(doc->len);
+  dir_clear(&write.dir);
+  dir_set_approx_size(&write.dir, write.size);
+  synced.set_test_data("syn", 4);
+  synced.set_write_len(4);
+  synced.f.sync = synced.f.use_first_key = 1;
+
+  off_t const      position = header.write_pos;
+  StripeSM::Copies copies;
+  {
+    SCOPED_MUTEX_LOCK(lock, stripe.mutex, this_ethread());
+    stripe.get_pending_writers().enqueue(&write);
+    REQUIRE(stripe.add_writer(synced.make_write(&stripe)));
+    stripe.aggregate_pending_writes(copies);
+    evacuator.wait_for_callback();
+    stripe.aggWrite(EVENT_NONE, nullptr);
+    CHECK(!stripe.is_io_in_progress());
+
+    std::vector<char> found(write.size);
+    CHECK(stripe.copy_from_aggregate_write_buffer(found.data(), write.dir, write.size));
+    CHECK(std::strncmp(found.data() + sizeof(Doc), DATA, sizeof(DATA)) == 0);
+  }
+  stripe.finish_copies(copies);
+  synced.wait_for_callback();
+
+  SCOPED_MUTEX_LOCK(lock, stripe.mutex, this_ethread());
+  char found[sizeof(DATA)] = {};
+  REQUIRE(pread(fileno(file), found, sizeof(found), position + sizeof(Doc)) == sizeof(found));
+  CHECK(std::strncmp(found, DATA, sizeof(DATA)) == 0);
 }
 
 TEST_CASE("get_evac_bucket returns a mutable reference")

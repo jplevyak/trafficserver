@@ -25,14 +25,22 @@
 #include "AggregateWriteBuffer.h"
 #include "tscore/ink_assert.h"
 
+#include <algorithm>
 #include <cstring>
 
-void
-AggregateWriteBuffer::add(Doc const *doc, int approx_size)
+AggregateWriteBuffer::Move
+AggregateWriteBuffer::add(Ptr<IOBufferData> const &document, int approx_size)
 {
-  std::memcpy(this->_buffer + this->_buffer_pos, doc, doc->len);
+  Move const &move   = this->_moves.emplace_back(this->_buffer + this->_buffer_pos, document);
   this->_buffer_pos += approx_size;
   this->add_bytes_pending_aggregation(-approx_size);
+  return move;
+}
+
+void
+AggregateWriteBuffer::Move::copy() const
+{
+  std::memcpy(this->to, this->document->data(), reinterpret_cast<Doc const *>(this->document->data())->len);
 }
 
 Doc *
@@ -58,5 +66,12 @@ void
 AggregateWriteBuffer::copy_from(char *dest, int offset, size_t nbytes) const
 {
   ink_assert((offset + nbytes) <= static_cast<size_t>(this->_buffer_pos));
-  memcpy(dest, this->_buffer + offset, nbytes);
+  char const *from = this->_buffer + offset;
+  if (auto const move =
+        std::find_if(this->_moves.begin(), this->_moves.end(), [from](Move const &move) { return move.to == from; });
+      move != this->_moves.end()) {
+    from   = move->document->data();
+    nbytes = std::min(nbytes, static_cast<size_t>(move->document->block_size()));
+  }
+  memcpy(dest, from, nbytes);
 }

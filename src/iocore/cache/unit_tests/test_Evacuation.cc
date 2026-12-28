@@ -312,7 +312,9 @@ private:
       REQUIRE(pread(_stripe->fd, _stripe->doc_evacuator->write.copy->data(), nbytes, _stripe->vol_offset(&from)) == nbytes);
       _stripe->get_preserved_dirs().find(from)->f.done = 1;
       _stripe->io.aiocb.aio_fildes                     = _stripe->fd;
-      _stripe->evacuateDocReadDone(AIO_EVENT_DONE, nullptr);
+      StripeSM::Copies copies;
+      _stripe->evacuateDocReadDone(copies);
+      _stripe->finish_copies(copies);
       REQUIRE(_stripe->get_pending_writers().head);
     }
     if (meanwhile != Meanwhile::NOTHING) {
@@ -332,7 +334,7 @@ private:
     data->alloc(iobuffer_size_to_index(SIZE, MAX_BUFFER_SIZE_INDEX));
     memset(data->start(), 'x', SIZE);
     data->fill(SIZE);
-    Queue<StripeWrite, Continuation::Link_link> copied;
+    StripeSM::Copies copies;
     for (FragmentWrite &write : _filling) {
       rand_CacheKey(&write.key);
       write.object_key  = write.key;
@@ -344,12 +346,9 @@ private:
       write.status      = StoreStatus::WAITING;
       REQUIRE(_stripe->add_writer(new StripeWrite(_stripe, &write)));
     }
-    _stripe->aggregate_pending_writes(copied);
+    _stripe->aggregate_pending_writes(copies);
     REQUIRE(!_stripe->get_pending_writers().head);
-    while (StripeWrite *write = copied.dequeue()) {
-      write->copy_to_write_buffer();
-      eventProcessor.schedule_imm(write, ET_CALL, AIO_EVENT_DONE);
-    }
+    _stripe->finish_copies(copies);
     REQUIRE(!_stripe->is_io_in_progress());
   }
 

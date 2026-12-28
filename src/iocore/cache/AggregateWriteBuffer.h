@@ -32,6 +32,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <vector>
 
 #define AGG_SIZE       (4 * 1024 * 1024) // 4MB
 #define AGG_HIGH_WATER (AGG_SIZE / 2)    // 2MB
@@ -41,6 +42,14 @@ class StripeWrite;
 class AggregateWriteBuffer
 {
 public:
+  /// A document that has space in the buffer, and is still to be copied there.
+  struct Move {
+    char             *to = nullptr;
+    Ptr<IOBufferData> document;
+
+    void copy() const;
+  };
+
   AggregateWriteBuffer()
   {
     this->_buffer = static_cast<char *>(ats_memalign(ats_pagesize(), AGG_SIZE));
@@ -63,29 +72,16 @@ public:
    */
   bool is_empty() const;
 
-  /**
-   * Add a new document to the buffer.
-   *
-   * This method copies the provided document into the buffer.
-   *
-   * This method may only be called if there is space at the current
-   * buffer position for the document, and the document has a correct len
-   * field. Use reset_buffer_pos to reset to the beginning of the buffer
-   * when it gets full. If this condition is not met, the new document may
-   * overrun the buffer.
-   *
-   * The buffer position will be updated to the end of the document's data
-   * and approx_size will be subtracted from the bytes pending aggregation.
-   *
-   * @param document: A pointer to the document to add to the buffer. It must
-   *   have a correct len field, and its headers and data must follow it. This
-   *   requires a pointer to a full document buffer - not just the Doc struct.
-   * @param approx_size The approximate size of all headers and data as
-   *   determined by Stripe::round_to_approx_size. The document may not need
-   *   this much space.
-   *
+  /** Make space for a document, and leave it to the caller to copy it.
+
+      Until the buffer is reset copy_from() takes the document from @a document, so that it does not matter whether it has been
+      copied. There must be space at the current buffer position, as for emplace(), which this moves and counts in the same way.
+
+      @param[in] document A Doc with a correct len field, followed by its headers and data. Must not change any more.
+      @param[in] approx_size The size of all that as determined by Stripe::round_to_approx_size. It may not need this much.
+      @return What the caller has to copy before the buffer is written to disk.
    */
-  void add(Doc const *document, int approx_size);
+  Move add(Ptr<IOBufferData> const &document, int approx_size);
 
   /**
    * Create a new document in the buffer.
@@ -126,7 +122,8 @@ public:
   /**
    * Copy part of the buffer.
    *
-   * The range of bytes to copy must fit within the written buffer.
+   * The range of bytes to copy must fit within the written buffer, and start with a document. That must have been copied to
+   * the buffer, unless it is from add().
    *
    * @param dest: The destination buffer.
    * @param offset: Byte offset to begin copying at.
@@ -147,6 +144,7 @@ private:
   char                                       *_buffer = nullptr;
   std::atomic<int>                            _bytes_pending_aggregation{0}; ///< Needs no lock.
   int                                         _buffer_pos = 0;
+  std::vector<Move>                           _moves; ///< What add() was called for since the buffer was reset.
 };
 
 inline Queue<StripeWrite, Continuation::Link_link> &
@@ -177,6 +175,7 @@ inline void
 AggregateWriteBuffer::reset_buffer_pos()
 {
   this->seek(0);
+  this->_moves.clear();
 }
 
 inline int

@@ -57,6 +57,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 // These macros allow two incrementing unsigned values x and y to maintain
 // their ordering when one of them overflows, given that the values stay close to each other.
@@ -717,7 +718,7 @@ StripeSM::dir_init_done(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */
 int
 StripeSM::aggWriteDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
 {
-  Queue<StripeWrite, Continuation::Link_link> tocall;
+  Copies copies;
   {
     SCOPED_MUTEX_LOCK(stripe_lock, mutex, this_ethread());
     cancel_trigger();
@@ -732,16 +733,13 @@ StripeSM::aggWriteDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     }
     this->_finish_write();
     if (!is_io_in_progress() && (this->_write_buffer.get_pending_writers().head || sync.head)) {
-      this->_fill_and_write(tocall);
+      this->_fill_and_write(copies);
     }
     _unfinished_copies.fetch_add(1); // So that none of the copies below is the last, and this starts the next write itself.
   }
 
   while (true) {
-    while (StripeWrite *c = tocall.dequeue()) {
-      c->copy_to_write_buffer();
-      eventProcessor.schedule_imm(c, ET_CALL, AIO_EVENT_DONE);
-    }
+    this->finish_copies(copies);
     if (!this->_is_last_copy()) {
       return EVENT_CONT;
     }
@@ -749,8 +747,23 @@ StripeSM::aggWriteDone(int /* event ATS_UNUSED */, Event * /* e ATS_UNUSED */)
     if (is_io_in_progress()) {
       return EVENT_CONT;
     }
-    this->_fill_and_write(tocall);
+    this->_fill_and_write(copies);
     _unfinished_copies.fetch_add(1);
+  }
+}
+
+void
+StripeSM::finish_copies(Copies &copies)
+{
+  for (AggregateWriteBuffer::Move const &move : copies.moves) {
+    move.copy();
+    _unfinished_moves.fetch_sub(1);
+    this->finish_copy();
+  }
+  copies.moves.clear();
+  while (StripeWrite *c = copies.writes.dequeue()) {
+    c->copy_to_write_buffer();
+    eventProcessor.schedule_imm(c, ET_CALL, AIO_EVENT_DONE);
   }
 }
 
@@ -819,24 +832,21 @@ StripeSM::_finish_write()
 int
 StripeSM::aggWrite(int event, void *data)
 {
-  Queue<StripeWrite, Continuation::Link_link> tocall;
-  int                                         ret = EVENT_CONT;
+  Copies copies;
+  int    ret = EVENT_CONT;
 
-  this->_fill_and_write(tocall);
-  while (StripeWrite *c = tocall.dequeue()) {
-    if (event == EVENT_CALL && c == data) {
-      ret = EVENT_RETURN; // The caller copies it as soon as it has given back the lock.
-    } else {
-      // There are seldom others, and to leave the copy to one whose thread is busy would hold up the stripe.
-      c->copy_to_write_buffer();
-      eventProcessor.schedule_imm(c, ET_CALL, AIO_EVENT_DONE);
-    }
+  this->_fill_and_write(copies);
+  if (auto *write = static_cast<StripeWrite *>(data); event == EVENT_CALL && write->doc) {
+    copies.writes.remove(write); // The caller copies it as soon as it has given back the lock.
+    ret = EVENT_RETURN;
   }
+  // There are seldom others, and to leave the copy to one whose thread is busy would hold up the stripe.
+  this->finish_copies(copies);
   return ret;
 }
 
 void
-StripeSM::_fill_and_write(Queue<StripeWrite, Continuation::Link_link> &tocall)
+StripeSM::_fill_and_write(Copies &copies)
 {
   ink_assert(!is_io_in_progress());
 
@@ -845,7 +855,7 @@ StripeSM::_fill_and_write(Queue<StripeWrite, Continuation::Link_link> &tocall)
   cancel_trigger();
 
 Lagain:
-  this->aggregate_pending_writes(tocall);
+  this->aggregate_pending_writes(copies);
 
   // if we got nothing...
   if (this->_write_buffer.is_empty()) {
@@ -855,7 +865,7 @@ Lagain:
     if (directory.header->write_pos == start) {
       // write aggregation too long, bad bad, punt on everything.
       Note("write aggregation exceeds vol size");
-      ink_assert(!tocall.head);
+      ink_assert(!copies.writes.head);
       ink_assert(false);
       while ((c = this->get_pending_writers().dequeue())) {
         this->_write_buffer.add_bytes_pending_aggregation(-static_cast<int>(c->size));
@@ -924,7 +934,7 @@ Lagain:
 }
 
 void
-StripeSM::aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &tocall)
+StripeSM::aggregate_pending_writes(Copies &copies)
 {
   for (auto *c = this->_write_buffer.get_pending_writers().head; c;) {
     int writelen = c->size;
@@ -936,7 +946,7 @@ StripeSM::aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &
     }
     DDbg(dbg_ctl_agg_read, "copying: %d, %" PRIu64 ", key: %d", this->_write_buffer.get_buffer_pos(),
          this->directory.header->write_pos + this->_write_buffer.get_buffer_pos(), c->write ? c->write->object_key.slice32(0) : 0);
-    [[maybe_unused]] int wrotelen = this->_agg_copy(c);
+    [[maybe_unused]] int wrotelen = this->_agg_copy(c, copies);
     ink_assert(writelen == wrotelen);
     this->publish_position();
     StripeWrite *n = static_cast<StripeWrite *>(c->link.next);
@@ -951,25 +961,25 @@ StripeSM::aggregate_pending_writes(Queue<StripeWrite, Continuation::Link_link> &
       }
       this->sync.insert(c, last);
     } else {
-      tocall.enqueue(c);
+      copies.writes.enqueue(c);
     }
     c = n;
   }
 }
 
 int
-StripeSM::_agg_copy(StripeWrite *write)
+StripeSM::_agg_copy(StripeWrite *write, Copies &copies)
 {
   write->has_space = true;
   if (write->write) {
     return this->_copy_writer_to_aggregation(write);
   } else {
-    return this->_copy_evacuator_to_aggregation(write);
+    return this->_copy_evacuator_to_aggregation(write, copies);
   }
 }
 
 int
-StripeSM::_copy_evacuator_to_aggregation(StripeWrite *write)
+StripeSM::_copy_evacuator_to_aggregation(StripeWrite *write, Copies &copies)
 {
   Doc *doc         = reinterpret_cast<Doc *>(write->copy->data());
   int  approx_size = this->round_to_approx_size(doc->len);
@@ -981,7 +991,9 @@ StripeSM::_copy_evacuator_to_aggregation(StripeWrite *write)
   doc->write_serial = this->directory.header->write_serial;
 
   off_t doc_offset{this->directory.header->write_pos + this->_write_buffer.get_buffer_pos()};
-  this->_write_buffer.add(doc, approx_size);
+  copies.moves.push_back(this->_write_buffer.add(write->copy, approx_size));
+  _unfinished_copies.fetch_add(1);
+  _unfinished_moves.fetch_add(1);
 
   dir_set_offset(&write->dir, this->offset_to_vol_offset(doc_offset));
   dir_set_phase(&write->dir, this->directory.header->phase);
@@ -1079,6 +1091,29 @@ StripeSM::WriteStarter::start(int /* event ATS_UNUSED */, void * /* data ATS_UNU
   return EVENT_DONE;
 }
 
+StripeSM::EvacuationReader::EvacuationReader(StripeSM *stripe) : Continuation(new_ProxyMutex()), _stripe(stripe)
+{
+  SET_HANDLER(&EvacuationReader::finish);
+}
+
+int
+StripeSM::EvacuationReader::finish(int /* event ATS_UNUSED */, void * /* data ATS_UNUSED */)
+{
+  Copies copies;
+  {
+    STRIPE_TRY_LOCK(lock, _stripe, this_ethread());
+    if (!lock.is_locked()) {
+      // The disk is idle until this has the lock, so do not wait for long as others do.
+      count_stripe_lock_contention(_stripe->cache_vol);
+      this_ethread()->schedule_imm_local(this);
+      return EVENT_CONT;
+    }
+    _stripe->evacuateDocReadDone(copies);
+  }
+  _stripe->finish_copies(copies);
+  return EVENT_DONE;
+}
+
 void
 StripeSM::agg_wrap()
 {
@@ -1133,10 +1168,9 @@ StripeSM::evac_range(off_t low, off_t high, int evac_phase)
       doc_evacuator = new StripeEvacuator(this, first->dir, io.aiocb.aio_nbytes);
 
       io.aiocb.aio_buf = doc_evacuator->write.copy->data();
-      io.action        = this;
+      io.action        = &_evacuation_reader;
       io.thread        = AIO_CALLBACK_THREAD_ANY;
       DDbg(dbg_ctl_cache_evac, "evac_range evacuating %X %" PRId64, dir_tag(&first->dir), dir_offset(&first->dir));
-      SET_HANDLER(&StripeSM::evacuateDocReadDone);
       ink_assert(ink_aio_read(&io) >= 0);
       return -1;
     }
@@ -1144,13 +1178,10 @@ StripeSM::evac_range(off_t low, off_t high, int evac_phase)
   return 0;
 }
 
-int
-StripeSM::evacuateDocReadDone(int event, Event *e)
+void
+StripeSM::evacuateDocReadDone(Copies &copies)
 {
   cancel_trigger();
-  if (event != AIO_EVENT_DONE) {
-    return EVENT_DONE;
-  }
   ink_assert(is_io_in_progress());
   set_io_not_in_progress();
   ink_assert(mutex->thread_holding == this_ethread());
@@ -1230,11 +1261,13 @@ StripeSM::evacuateDocReadDone(int event, Event *e)
     ink_assert(this->mutex->thread_holding == this_ethread());
     evacuate_fragments(&next_key, &doc_evacuator->earliest_key, !b->readers, this);
   }
-  return evacuateWrite(doc_evacuator, event, e);
+  this->_queue_evacuator(doc_evacuator);
+  this->_fill_and_write(copies);
+  return;
 Ldone:
   delete doc_evacuator;
   doc_evacuator = nullptr;
-  return aggWrite(event, e);
+  this->_fill_and_write(copies);
 }
 
 static int
@@ -1275,8 +1308,8 @@ evacuate_fragments(CacheKey *key, CacheKey *earliest_key, int force, StripeSM *s
   return i;
 }
 
-int
-StripeSM::evacuateWrite(StripeEvacuator *evacuator, int event, Event *e)
+void
+StripeSM::_queue_evacuator(StripeEvacuator *evacuator)
 {
   // push to front of aggregation write list, so it is written first
 
@@ -1292,7 +1325,6 @@ StripeSM::evacuateWrite(StripeEvacuator *evacuator, int event, Event *e)
   }
   ink_assert(write->size <= AGG_SIZE);
   this->_write_buffer.get_pending_writers().insert(write, after);
-  return aggWrite(event, e);
 }
 
 bool
@@ -1368,6 +1400,10 @@ StripeSM::shutdown(EThread *shutdown_thread)
   // directories have not been inserted for these writes
   if (!this->_write_buffer.is_empty()) {
     Dbg(dbg_ctl_cache_dir_sync, "Dir %s: flushing agg buffer first", this->hash_text.get());
+    // What was moved is in the directory. Whoever copies it needs no lock for that, and is at it.
+    while (_unfinished_moves.load() != 0) {
+      std::this_thread::yield();
+    }
     if (!this->flush_aggregate_write_buffer(this->fd)) {
       // Don't rely on the attach gate to reject the cursor this failure leaves.
       Error("Dir %s: aggregation buffer flush failed during shutdown; syncing the directory to disk", this->hash_text.get());
