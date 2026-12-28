@@ -72,6 +72,7 @@ struct StorageVolumeEntry {
   int64_t              ram_cache_cutoff = -1;
   int                  avg_obj_size     = -1;
   int                  fragment_size    = -1;
+  std::string          engine           = "stripe"; ///< What stores the objects. Only stripes are on spans.
   std::vector<SpanRef> spans;
 };
 

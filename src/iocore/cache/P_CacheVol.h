@@ -35,6 +35,12 @@
 struct CacheShard;
 struct DiskStripe;
 
+/// What stores the objects of a volume.
+enum class EngineType {
+  STRIPE, ///< Disks, which are divided into stripes.
+  MEMORY,
+};
+
 struct CacheVol {
   int          vol_number       = -1;
   CacheType    scheme           = CacheType::NONE;
@@ -42,6 +48,7 @@ struct CacheVol {
   int          num_vols         = 0;
   int          avg_obj_size     = -1; // Defer to the records.config if not overriden
   int          fragment_size    = -1; // Defer to the records.config if not overriden
+  EngineType   engine           = EngineType::STRIPE;
   bool         ramcache_enabled = true;
   int64_t      ram_cache_size   = -1;      // Per-volume RAM cache size (-1 = use shared allocation)
   int64_t      ram_cache_cutoff = -1;      // Per-volume RAM cache cutoff (-1 = use global cutoff)

@@ -76,6 +76,8 @@ static void cplist_update();
 static int  create_volume(int volume_number, off_t size_in_blocks, CacheType scheme, CacheVol *cp, int &next_disk);
 static int  fillExclusiveDisks(CacheVol *cp);
 static void cplist_apply_config_settings(CacheVol *cp, const ConfigVol *config_vol);
+static void open_volumes();
+static bool has_volume_without_disks();
 
 static size_t DEFAULT_RAM_CACHE_MULTIPLIER = 10; // I.e. 10x 1MB per 1GB of disk.
 
@@ -119,6 +121,10 @@ extern ConfigVolumes   config_volumes;
 
 static const int DEFAULT_CACHE_OPTIONS = (O_RDWR);
 
+// A volume without disks is divided so that threads seldom wait for the same lock.
+static constexpr int64_t MIN_SHARD_MB = 128;
+static constexpr int64_t MAX_SHARDS   = 16;
+
 // explicit pair for random table in build_vol_hash_table
 struct rtable_pair {
   unsigned int rval; ///< relative value, used to sort.
@@ -142,18 +148,15 @@ CachePeriodicMetricsUpdate()
 
   int64_t total_sum = 0;
 
-  // Make sure the bytes_used per volume is always reset to zero, this can update the
-  // volume metric more than once (once per disk). This happens once every sync
-  // period (5s), and nothing else modifies these metrics.
-  for (int i = 0; i < gnstripes; ++i) {
-    ts::Metrics::Gauge::store(gstripes[i]->cache_vol->vol_rsb.bytes_used, 0);
-  }
-
-  for (int i = 0; i < gnstripes; ++i) {
-    StripeSM *v    = gstripes[i];
-    int64_t   used = v->shard.fragments->bytes_used();
-
-    ts::Metrics::Gauge::increment(v->cache_vol->vol_rsb.bytes_used, used); // This assumes they start at zero
+  for (CacheVol *cp = cp_list.head; cp; cp = cp->link.next) {
+    if (!cp->shards) {
+      continue; // Not one of this cache.
+    }
+    int64_t used = 0;
+    for (int i = 0; i < cp->num_vols; ++i) {
+      used += cp->shards[i]->fragments->bytes_used();
+    }
+    ts::Metrics::Gauge::store(cp->vol_rsb.bytes_used, used);
     total_sum += used;
   }
 
@@ -335,7 +338,9 @@ CacheProcessor::start_internal(int flags)
   // Exiting with background threads in operation will likely cause a seg fault
   start_done = 1;
 
-  if (gndisks == 0) {
+  if (gndisks == 0 && has_volume_without_disks() && (this->waitForCache() < 2 || theCacheStore.n_spans_in_config == 0)) {
+    open_volumes();
+  } else if (gndisks == 0) {
     CacheProcessor::initialized = CacheInitState::FAILED;
     // Have to do this here because no IO events were scheduled and so @c diskInitialized() won't be called.
     if (cb_after_init) {
@@ -763,7 +768,8 @@ CacheProcessor::find_by_path(std::string_view path)
 bool
 CacheProcessor::has_online_storage() const
 {
-  return std::any_of(gdisks.begin(), gdisks.end(), [](auto &disk) { return !DISK_BAD(disk) && disk->online; });
+  return std::any_of(gdisks.begin(), gdisks.end(), [](auto &disk) { return !DISK_BAD(disk) && disk->online; }) ||
+         has_volume_without_disks();
 }
 
 CacheInitState
@@ -786,7 +792,6 @@ CacheProcessor::diskInitialized()
 {
   int n_init    = initialize_disk++;
   int bad_disks = 0;
-  int res       = 0;
   int i;
 
   // Wait for all the cache disks are initialized
@@ -826,6 +831,31 @@ CacheProcessor::diskInitialized()
   ts::Metrics::Gauge::decrement(cache_rsb.span_failing, bad_disks);
   ts::Metrics::Gauge::store(cache_rsb.span_online, gndisks);
 
+  open_volumes();
+}
+
+/// Whether a volume is configured that needs no disk.
+static bool
+has_volume_without_disks()
+{
+  for (ConfigVol const *config_vol = config_volumes.cp_queue.head; config_vol; config_vol = config_vol->link.next) {
+    if (config_vol->engine != EngineType::STRIPE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Make the volumes, and open the cache on them, once it is known which disks are good.
+static void
+open_volumes()
+{
+  int const  check = CacheProcessor::check;
+  bool const clear = CacheProcessor::clear;
+  bool const fix   = CacheProcessor::fix;
+  int        res   = 0;
+  int        i;
+
   /* create the cachevol list only if num volumes are greater than 0. */
   if (config_volumes.num_volumes == 0) {
     /* if no volumes, default to just an http cache */
@@ -841,7 +871,7 @@ CacheProcessor::diskInitialized()
   if (res == -1) {
     /* problems initializing the volume.config. Punt */
     gnstripes = 0;
-    cacheInitialized();
+    cacheProcessor.cacheInitialized();
     return;
   } else {
     CacheVol *cp = cp_list.head;
@@ -972,6 +1002,7 @@ cplist_reconfigure()
     // Convert relative volume size into absolute size
     double percent_remaining = 100.00;
     for (ConfigVol *config_vol = config_volumes.cp_queue.head; config_vol; config_vol = config_vol->link.next) {
+      // Those that are not on the disks always have an absolute size.
       if (config_vol->size.in_percent) {
         if (config_vol->size.percent > percent_remaining) {
           Warning("total volume sizes added up to more than 100%%!");
@@ -1032,6 +1063,19 @@ cplist_reconfigure()
     /* go through volume config and grow and create volumes */
     for (ConfigVol *config_vol = config_volumes.cp_queue.head; config_vol; config_vol = config_vol->link.next) {
       Dbg(dbg_ctl_cache_init, "volume id=%d", config_vol->number);
+
+      if (config_vol->engine != EngineType::STRIPE) {
+        CacheVol *new_cp   = new CacheVol();
+        new_cp->vol_number = config_vol->number;
+        new_cp->scheme     = config_vol->scheme;
+        new_cp->engine     = config_vol->engine;
+        new_cp->size       = (static_cast<off_t>(config_vol->size.absolute_value) * 1024 * 1024) / STORE_BLOCK_SIZE;
+        new_cp->num_vols   = std::clamp<int64_t>(config_vol->size.absolute_value / MIN_SHARD_MB, 1, MAX_SHARDS);
+        cp_list.enqueue(new_cp);
+        cp_list_len++;
+        config_vol->cachep = new_cp;
+        continue;
+      }
 
       int64_t size = 0;
 
@@ -1284,7 +1328,7 @@ register_cache_stats(CacheStatsBlock *rsb, const std::string &prefix)
 void
 cplist_apply_config_settings(CacheVol *cp, const ConfigVol *config_vol)
 {
-  cp->ramcache_enabled = config_vol->ramcache_enabled;
+  cp->ramcache_enabled = config_vol->ramcache_enabled && config_vol->engine == EngineType::STRIPE;
   cp->avg_obj_size     = config_vol->avg_obj_size;
   cp->fragment_size    = config_vol->fragment_size;
   cp->ram_cache_size   = config_vol->ram_cache_size;
@@ -1300,7 +1344,8 @@ cplist_update()
 
   while (cp) {
     for (config_vol = config_volumes.cp_queue.head; config_vol; config_vol = config_vol->link.next) {
-      if (config_vol->number == cp->vol_number) {
+      // One that is not on the disks any more is deleted from them.
+      if (config_vol->number == cp->vol_number && config_vol->engine == EngineType::STRIPE) {
         if (cp->scheme == config_vol->scheme) {
           config_vol->cachep = cp;
         } else {
@@ -1737,7 +1782,21 @@ CacheProcessor::cacheInitialized()
         dir_sync_init();
       }
       cache_init_ok = 1;
-    } else {
+    }
+
+    for (CacheVol *cp = cp_list.head; cp; cp = cp->link.next) {
+      if (cp->engine == EngineType::STRIPE) {
+        continue;
+      }
+      for (int i = 0; i < cp->num_vols; ++i) {
+        int64_t const capacity = cp->shards[i]->fragments->capacity();
+        ts::Metrics::Gauge::increment(cp->vol_rsb.bytes_total, capacity);
+        ts::Metrics::Gauge::increment(cache_rsb.bytes_total, capacity);
+      }
+      cache_init_ok = 1;
+    }
+
+    if (!cache_init_ok) {
       Warning("cache unable to open any vols, disabled");
     }
   }

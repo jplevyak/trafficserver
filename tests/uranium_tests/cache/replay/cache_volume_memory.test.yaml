@@ -1,0 +1,148 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta:
+  version: "1.0"
+
+# The only volume is in memory and there are no spans, so all that is cached is in the engine for that.
+urtest:
+  description: "Cache objects in a volume that is in memory only"
+
+  dns:
+    name: "dns"
+
+  server:
+    name: "server"
+
+  client:
+    name: "client"
+
+  ats:
+    name: "ts"
+
+    records_config:
+      proxy.config.http.wait_for_cache: 1
+      proxy.config.http.insert_response_via_str: 0
+
+    storage_yaml:
+      cache:
+        volumes:
+          - id: 1
+            size: "256M"
+            engine: "memory"
+
+    metric_checks:
+      - metric: "proxy.process.cache.volume_1.bytes_total"
+        value: 268435456
+      - metric: "proxy.process.http.cache_hit_fresh"
+        value: 2
+
+    remap_config:
+      - from: "http://memory.example.com/"
+        to: "http://backend.ex:{SERVER_HTTP_PORT}/"
+
+sessions:
+- transactions:
+
+  # The first fits in the head of the object, and the second has more fragments.
+  - client-request:
+      method: "GET"
+      version: "1.1"
+      url: "/small"
+      headers:
+        fields:
+          - [Host, memory.example.com]
+          - [uuid, 1]
+
+    server-response:
+      status: 200
+      reason: OK
+      headers:
+        fields:
+          - [Content-Type, "text/plain"]
+          - [Cache-Control, "max-age=3600"]
+      content:
+        size: 1000
+
+    proxy-response:
+      status: 200
+
+  - client-request:
+      method: "GET"
+      version: "1.1"
+      url: "/large"
+      headers:
+        fields:
+          - [Host, memory.example.com]
+          - [uuid, 2]
+
+    server-response:
+      status: 200
+      reason: OK
+      headers:
+        fields:
+          - [Content-Type, "text/plain"]
+          - [Cache-Control, "max-age=3600"]
+      content:
+        size: 3000000
+
+    proxy-response:
+      status: 200
+
+  # The origin would fail these.
+  - client-request:
+      method: "GET"
+      version: "1.1"
+      url: "/small"
+      headers:
+        fields:
+          - [Host, memory.example.com]
+          - [uuid, 3]
+
+    server-response:
+      status: 500
+      reason: Failed
+      headers:
+        fields:
+          - [Content-Type, "text/plain"]
+          - [Cache-Control, "max-age=3600"]
+      content:
+        size: 0
+
+    proxy-response:
+      status: 200
+
+  - client-request:
+      method: "GET"
+      version: "1.1"
+      url: "/large"
+      headers:
+        fields:
+          - [Host, memory.example.com]
+          - [uuid, 4]
+
+    server-response:
+      status: 500
+      reason: Failed
+      headers:
+        fields:
+          - [Content-Type, "text/plain"]
+          - [Cache-Control, "max-age=3600"]
+      content:
+        size: 0
+
+    proxy-response:
+      status: 200

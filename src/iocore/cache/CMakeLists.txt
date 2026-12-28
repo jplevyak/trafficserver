@@ -32,6 +32,7 @@ add_library(
     CacheVC.cc
     CacheWrite.cc
     FragmentEngine.cc
+    MemoryEngine.cc
     PreservationTable.cc
     RamCacheCLFUS.cc
     RamCacheLRU.cc
@@ -113,6 +114,7 @@ if(BUILD_TESTING)
   add_cache_test(StripeTryLock unit_tests/test_StripeTryLock.cc)
   add_cache_test(LockFreeRead unit_tests/test_LockFreeRead.cc)
   add_cache_test(FragmentEngine unit_tests/test_FragmentEngine.cc)
+  add_cache_test(MemoryEngine unit_tests/test_MemoryEngine.cc)
   add_cache_test(Evacuation unit_tests/test_Evacuation.cc)
   add_cache_test(Scan unit_tests/test_Scan.cc)
   add_cache_test(CacheAggregateWriteBuffer unit_tests/test_AggregateWriteBuffer.cc)

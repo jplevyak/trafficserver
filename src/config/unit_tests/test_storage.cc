@@ -28,6 +28,7 @@
 #include "config_test_temp_file.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "swoc/Errata.h"
 #include "tsutil/ts_diag_levels.h"
@@ -756,6 +757,43 @@ TEST_CASE("VolumeParser returns error for missing file", "[storage][legacy][volu
   VolumeParser parser;
   auto         result = parser.parse("/nonexistent/volume.config");
   CHECK_FALSE(result.ok());
+}
+
+namespace
+{
+struct EngineCase {
+  char const *description;
+  char const *volume; ///< Its keys other than the id.
+  char const *engine; ///< What it has, or @c nullptr if the volume is refused.
+};
+constexpr char const *REFUSED = nullptr;
+} // namespace
+
+TEST_CASE("StorageParser reads the engine of a volume", "[storage][parser][engine]")
+{
+  auto const test = GENERATE(values<EngineCase>({
+    {"none",               "size: 50%",                                        "stripe"},
+    {"stripes",            "engine: stripe, size: 50%",                        "stripe"},
+    {"memory",             "engine: memory, size: 256M",                       "memory"},
+    {"unknown",            "engine: tape, size: 256M",                         REFUSED },
+    {"memory, no size",    "engine: memory",                                   REFUSED },
+    {"memory, percentage", "engine: memory, size: 50%",                        REFUSED },
+    {"memory, too small",  "engine: memory, size: 64M",                        REFUSED },
+    {"memory, on a span",  "engine: memory, size: 256M, spans: [{use: disk}]", REFUSED },
+  }));
+  CAPTURE(test.description);
+
+  auto const result = StorageParser{}.parse_content("cache:\n  volumes:\n    - {id: 1, " + std::string(test.volume) + "}\n");
+  REQUIRE(result.ok() == (test.engine != REFUSED));
+  if (test.engine != REFUSED) {
+    REQUIRE(result.value.volumes.size() == 1);
+    CHECK(result.value.volumes[0].engine == test.engine);
+
+    auto const again = StorageParser{}.parse_content(StorageMarshaller{}.to_yaml(result.value));
+    REQUIRE(again.ok());
+    REQUIRE(again.value.volumes.size() == 1);
+    CHECK(again.value.volumes[0].engine == test.engine);
+  }
 }
 
 TEST_CASE("StorageMarshaller produces valid YAML", "[storage][marshaller][yaml]")

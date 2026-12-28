@@ -649,7 +649,8 @@ ConfigVolumes::complement()
   SizeTracker                                  volume_tracker;
   std::unordered_map<std::string, SizeTracker> span_size_map;
 
-  // Find missing size and remaining size in percentage
+  // Find missing size and remaining size in percentage. Volumes that are not on the spans always have a size, which is no part of
+  // it.
   for (ConfigVol *conf = cp_queue.head; conf != nullptr; conf = cp_queue.next(conf)) {
     if (!conf->spans.empty()) {
       for (const auto &span : conf->spans) {

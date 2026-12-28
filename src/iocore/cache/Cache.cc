@@ -26,6 +26,7 @@
 #include "CacheVC.h"
 #include "P_CacheDoc.h"
 #include "P_CacheInternal.h"
+#include "MemoryEngine.h"
 #include "Stripe.h"
 #include "StripeSM.h"
 #include "iocore/cache/Cache.h"
@@ -41,6 +42,8 @@
 #include <fstream>
 #include <string>
 #include <filesystem>
+#include <utility>
+#include <vector>
 
 #define SCAN_BUF_SIZE              RECOVERY_SIZE
 #define SCAN_WRITER_LOCK_MAX_RETRY 5
@@ -272,6 +275,21 @@ Cache::open_done()
   return 0;
 }
 
+/// Make a part of a volume that is not on the disks. It is kept until the process ends, as the stripes are.
+static CacheShard *
+new_shard(CacheVol *cp, int index)
+{
+  auto *engine        = new MemoryEngine(static_cast<int64_t>(cp->size) * STORE_BLOCK_SIZE / cp->num_vols);
+  engine->target_size = std::max(cp->fragment_size, 0);
+  auto *shard         = new CacheShard("memory", -1);
+  shard->fragments    = engine;
+  shard->cache_vol    = cp;
+
+  std::string const name = "memory " + std::to_string(cp->vol_number) + ":" + std::to_string(index);
+  CryptoContext().hash_immediate(shard->hash_id, name.data(), static_cast<int>(name.size()));
+  return shard;
+}
+
 int
 Cache::open(bool clear, bool /* fix ATS_UNUSED */)
 {
@@ -285,30 +303,44 @@ Cache::open(bool clear, bool /* fix ATS_UNUSED */)
   RecEstablishStaticConfigInt32(cache_config_min_average_object_size, "proxy.config.cache.min_average_object_size");
   Dbg(dbg_ctl_cache_init, "Cache::open - proxy.config.cache.min_average_object_size = %d", cache_config_min_average_object_size);
 
-  CacheVol *cp = cp_list.head;
-  for (; cp; cp = cp->link.next) {
-    if (cp->scheme == scheme) {
-      cp->shards = static_cast<CacheShard **>(ats_malloc(cp->num_vols * sizeof(CacheShard *)));
-      int vol_no = 0;
-      for (i = 0; i < gndisks; i++) {
-        if (cp->disk_stripes[i] && !DISK_BAD(cp->disk_stripes[i]->disk)) {
-          DiskStripeBlockQueue *q = cp->disk_stripes[i]->dpb_queue.head;
-          for (; q; q = q->link.next) {
-            blocks            = q->b->len;
-            CacheDisk *d      = cp->disk_stripes[i]->disk;
-            auto      *stripe = new StripeSM(d, blocks, q->b->offset, cp->avg_obj_size, cp->fragment_size);
-            stripe->cache     = this;
-            stripe->set_cache_vol(cp);
-            cp->shards[vol_no++] = &stripe->shard;
-
-            bool vol_clear = clear || d->cleared || q->new_block;
-            stripe->init(vol_clear);
-            cache_size += blocks;
-          }
+  // All are made before any is started, as the last to be ready has to know how many there are.
+  std::vector<std::pair<StripeSM *, bool>> to_init;
+  int                                      n_without_disks = 0;
+  for (CacheVol *cp = cp_list.head; cp; cp = cp->link.next) {
+    if (cp->scheme != scheme) {
+      continue;
+    }
+    cp->shards = static_cast<CacheShard **>(ats_malloc(cp->num_vols * sizeof(CacheShard *)));
+    if (cp->engine != EngineType::STRIPE) {
+      for (i = 0; i < cp->num_vols; ++i) {
+        cp->shards[i] = new_shard(cp, i);
+      }
+      n_without_disks += cp->num_vols;
+      continue;
+    }
+    int vol_no = 0;
+    for (i = 0; i < gndisks; i++) {
+      if (cp->disk_stripes[i] && !DISK_BAD(cp->disk_stripes[i]->disk)) {
+        DiskStripeBlockQueue *q = cp->disk_stripes[i]->dpb_queue.head;
+        for (; q; q = q->link.next) {
+          blocks            = q->b->len;
+          CacheDisk *d      = cp->disk_stripes[i]->disk;
+          auto      *stripe = new StripeSM(d, blocks, q->b->offset, cp->avg_obj_size, cp->fragment_size);
+          stripe->cache     = this;
+          stripe->set_cache_vol(cp);
+          cp->shards[vol_no++] = &stripe->shard;
+          to_init.emplace_back(stripe, clear || d->cleared || q->new_block);
+          cache_size += blocks;
         }
       }
-      total_nvol += vol_no;
     }
+  }
+  total_nvol = static_cast<int>(to_init.size()) + n_without_disks;
+  for (auto const &[stripe, vol_clear] : to_init) {
+    stripe->init(vol_clear);
+  }
+  for (i = 0; i < n_without_disks; ++i) {
+    this->vol_initialized(true);
   }
   if (total_nvol == 0) {
     return open_done();

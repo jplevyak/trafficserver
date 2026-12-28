@@ -54,7 +54,7 @@ constexpr int64_t  LARGE       = 3 * 1024 * 1024; ///< Has several fragments aft
 
     It has its own form and sizes of a fragment, so that nothing else can depend on those of a stripe.
  */
-class MemoryEngine : public FragmentEngine
+class ScriptedEngine : public FragmentEngine
 {
 public:
   enum class Answers {
@@ -316,7 +316,7 @@ private:
   using Id = std::pair<uint64_t, uint64_t>;
 
   struct Wait : public Continuation {
-    Wait(MemoryEngine &engine, FragmentRead &read) : Continuation(read.reader->mutex.get()), _engine(engine), _read(read)
+    Wait(ScriptedEngine &engine, FragmentRead &read) : Continuation(read.reader->mutex.get()), _engine(engine), _read(read)
     {
       SET_HANDLER(&Wait::done);
     }
@@ -334,12 +334,13 @@ private:
     Event *event = nullptr;
 
   private:
-    MemoryEngine &_engine;
-    FragmentRead &_read;
+    ScriptedEngine &_engine;
+    FragmentRead   &_read;
   };
 
   struct WriteWait : public Continuation {
-    WriteWait(MemoryEngine &engine, FragmentWrite &write) : Continuation(write.writer->mutex.get()), _engine(engine), _write(write)
+    WriteWait(ScriptedEngine &engine, FragmentWrite &write)
+      : Continuation(write.writer->mutex.get()), _engine(engine), _write(write)
     {
       SET_HANDLER(&WriteWait::done);
     }
@@ -355,12 +356,12 @@ private:
     }
 
   private:
-    MemoryEngine  &_engine;
-    FragmentWrite &_write;
+    ScriptedEngine &_engine;
+    FragmentWrite  &_write;
   };
 
   struct ScanWait : public Continuation {
-    ScanWait(MemoryEngine &engine, FragmentScan &scan) : Continuation(scan.reader->mutex.get()), _engine(engine), _scan(scan)
+    ScanWait(ScriptedEngine &engine, FragmentScan &scan) : Continuation(scan.reader->mutex.get()), _engine(engine), _scan(scan)
     {
       SET_HANDLER(&ScanWait::done);
     }
@@ -376,8 +377,8 @@ private:
     }
 
   private:
-    MemoryEngine &_engine;
-    FragmentScan &_scan;
+    ScriptedEngine &_engine;
+    FragmentScan   &_scan;
   };
 
   static Id
@@ -468,7 +469,7 @@ constexpr bool IS_EXPIRING  = true;
 constexpr bool NOT_EXPIRING = false;
 constexpr bool IS_REMOVED   = true;
 
-using Answers = MemoryEngine::Answers;
+using Answers = ScriptedEngine::Answers;
 
 struct Case {
   char const *description;
@@ -1025,7 +1026,7 @@ private:
   }
 
   std::vector<std::unique_ptr<StripeLockHolder>> _busy;
-  MemoryEngine                                   _engine;
+  ScriptedEngine                                 _engine;
   Object                                         _small{"http://engine.example.com/small", SMALL};
   Object                                         _large{"http://engine.example.com/large", LARGE};
   Object                                         _html{"http://engine.example.com/two", SMALL};
@@ -1095,7 +1096,7 @@ TEST_CASE("Objects are opened for writing where there is no stripe", "[cache][wr
   for (CacheStatsBlock *rsb : {&cache_rsb, &vol.vol_rsb}) {
     rsb->write_backlog_failure = ts::Metrics::Counter::createPtr("unit_test.shard.write_backlog_failure");
   }
-  MemoryEngine engine;
+  ScriptedEngine engine;
   engine.is_overloaded = test.is_behind;
   CacheShard shard{PATH, -1};
   shard.fragments = &engine;

@@ -114,9 +114,19 @@ For :code:`volumes` the keys are
 |                  |             | together with ``avg_obj_size`` as well, since a larger fragment size could reduce the number of         |
 |                  |             | directory entries needed for a large object. Note that this setting has a maximmum value of 4MB.        |
 +------------------+-------------+---------------------------------------------------------------------------------------------------------+
+| engine           | enumeration | What stores the objects of this volume. The default is ``stripe``, which uses the spans. With           |
+|                  | string      | ``memory`` they are kept in memory only, so they are lost in a restart. Once the volume is full the     |
+|                  |             | objects that were not used for longest are lost. It needs an absolute ``size`` of at least 128M, which  |
+|                  |             | is no part of the spans, and cannot have ``spans``. The ``ram_cache`` keys and ``avg_obj_size`` do not  |
+|                  |             | apply.                                                                                                  |
++------------------+-------------+---------------------------------------------------------------------------------------------------------+
 | spans            | list        | Spans that provide storage for this volume. Defaults to                                                 |
 |                  |             | all spans.                                                                                              |
 +------------------+-------------+---------------------------------------------------------------------------------------------------------+
+
+Without a :file:`hosting.config`, objects go to all of the volumes in proportion to their sizes, whatever their engines are. To
+choose what is kept in memory, name the volume there or with ``@volume=`` in :file:`remap.config`. A cache with only ``memory``
+volumes needs no spans.
 
 For :code:`volumes:spans` the keys are
 

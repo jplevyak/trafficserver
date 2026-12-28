@@ -64,17 +64,22 @@ constexpr char KEY_RAM_CACHE_SIZE[]   = "ram_cache_size";
 constexpr char KEY_RAM_CACHE_CUTOFF[] = "ram_cache_cutoff";
 constexpr char KEY_AVG_OBJ_SIZE[]     = "avg_obj_size";
 constexpr char KEY_FRAGMENT_SIZE[]    = "fragment_size";
+constexpr char KEY_ENGINE[]           = "engine";
+
+constexpr char    ENGINE_STRIPE[]    = "stripe";
+constexpr char    ENGINE_MEMORY[]    = "memory";
+constexpr int64_t MIN_ENGINE_SIZE_MB = 128; ///< The same as for a volume of stripes.
 
 // YAML key names - volume span refs
 constexpr char KEY_USE[] = "use";
 
 constexpr int MAX_VOLUME_IDX = 255;
 
-std::set<std::string> const valid_cache_keys   = {KEY_SPANS, KEY_VOLUMES};
-std::set<std::string> const valid_span_keys    = {KEY_NAME, KEY_PATH, KEY_SIZE, KEY_HASH_SEED};
-std::set<std::string> const valid_volume_keys  = {KEY_ID,           KEY_SCHEME,         KEY_SIZE,
-                                                  KEY_RAM_CACHE,    KEY_RAM_CACHE_SIZE, KEY_RAM_CACHE_CUTOFF,
-                                                  KEY_AVG_OBJ_SIZE, KEY_FRAGMENT_SIZE,  KEY_SPANS};
+std::set<std::string> const valid_cache_keys  = {KEY_SPANS, KEY_VOLUMES};
+std::set<std::string> const valid_span_keys   = {KEY_NAME, KEY_PATH, KEY_SIZE, KEY_HASH_SEED};
+std::set<std::string> const valid_volume_keys = {
+  KEY_ID,           KEY_SCHEME,        KEY_SIZE,  KEY_RAM_CACHE, KEY_RAM_CACHE_SIZE, KEY_RAM_CACHE_CUTOFF,
+  KEY_AVG_OBJ_SIZE, KEY_FRAGMENT_SIZE, KEY_SPANS, KEY_ENGINE};
 std::set<std::string> const valid_spanref_keys = {KEY_USE, KEY_SIZE};
 
 /**
@@ -578,6 +583,21 @@ template <> struct convert<config::StorageVolumeEntry> {
       }
     }
 
+    if (node[KEY_ENGINE]) {
+      vol.engine = node[KEY_ENGINE].as<std::string>();
+      if (vol.engine != ENGINE_STRIPE && vol.engine != ENGINE_MEMORY) {
+        throw ParserException(node.Mark(), "invalid 'engine' value: " + vol.engine);
+      }
+      if (vol.engine != ENGINE_STRIPE) {
+        if (!vol.spans.empty()) {
+          throw ParserException(node.Mark(), "'spans' are only for a volume with the engine 'stripe'");
+        }
+        if (vol.size.in_percent || vol.size.absolute_value < MIN_ENGINE_SIZE_MB) {
+          throw ParserException(node.Mark(), "a volume with the engine '" + vol.engine + "' needs a 'size' of at least 128M");
+        }
+      }
+    }
+
     return true;
   }
 };
@@ -803,6 +823,9 @@ StorageMarshaller::to_yaml(StorageConfig const &config)
       if (vol.fragment_size >= 0) {
         out << YAML::Key << KEY_FRAGMENT_SIZE << YAML::Value << std::to_string(vol.fragment_size);
       }
+      if (vol.engine != ENGINE_STRIPE) {
+        out << YAML::Key << KEY_ENGINE << YAML::Value << vol.engine;
+      }
       if (!vol.spans.empty()) {
         out << YAML::Key << KEY_SPANS << YAML::Value << YAML::BeginSeq;
         for (auto const &sr : vol.spans) {
@@ -872,6 +895,9 @@ StorageMarshaller::to_json(StorageConfig const &config)
       }
       if (vol.fragment_size >= 0) {
         out << YAML::Key << KEY_FRAGMENT_SIZE << YAML::Value << std::to_string(vol.fragment_size);
+      }
+      if (vol.engine != ENGINE_STRIPE) {
+        out << YAML::Key << KEY_ENGINE << YAML::Value << vol.engine;
       }
       if (!vol.spans.empty()) {
         out << YAML::Key << KEY_SPANS << YAML::Value << YAML::BeginSeq;
