@@ -278,10 +278,11 @@ scan(HashDbEngine &engine, int max = INT_MAX)
     SCOPED_MUTEX_LOCK(lock, scanner.mutex, this_ethread());
     eventProcessor.schedule_imm(&scanner);
   }
-  for (int n_polls = 0; !scanner.is_done; ++n_polls) {
-    REQUIRE(n_polls < 10000);
+  // The scanner checks what it finds on the event thread, and only one thread at a time may use the assertions of Catch2.
+  for (int n_polls = 0; !scanner.is_done && n_polls < 10000; ++n_polls) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+  REQUIRE(scanner.is_done);
   SCOPED_MUTEX_LOCK(lock, scanner.mutex, this_ethread());
   return scanner.n_found;
 }
