@@ -533,6 +533,28 @@ TEST_CASE("A scan comes to each head in a database once", "[cache][hashdb][scan]
   CHECK(scan(*engine).empty());
 }
 
+TEST_CASE("A scan does not come to what was removed before it", "[cache][hashdb][scan]")
+{
+  register_cache_stats(&cache_rsb, "proxy.process.cache"); // To store alternates counts them.
+  constexpr int N_HEADS  = 200;
+  constexpr int N_ROUNDS = 10; // The database has to remove them just after the scan has read them.
+  TempPath      path;
+  auto          engine = path.open();
+  REQUIRE(!engine->has_failed());
+  for (int round = 0; round < N_ROUNDS; ++round) {
+    CAPTURE(round);
+    std::vector<FragmentRef> refs;
+    for (int i = 0; i < N_HEADS; ++i) {
+      refs.push_back(add_head(*engine, i));
+    }
+    CHECK(scan(*engine).size() == N_HEADS);
+    for (int i = 0; i < N_HEADS; ++i) {
+      engine->remove(make_key(i), refs[i]);
+    }
+    CHECK(scan(*engine).size() == 0);
+  }
+}
+
 TEST_CASE("A fragment in a database that is pinned is not lost", "[cache][hashdb]")
 {
   constexpr uint32_t PIN_TIME = 3600;

@@ -180,13 +180,17 @@ public:
     : Continuation(scan->reader->mutex.get()), _engine(engine), _scan(scan), _thread(this_ethread())
   {
     SET_HANDLER(&Walk::_loaded);
-    // Those that the database may not have yet.
+    // The database may not have these changes yet. It can have them by the time that what was read before is looked at, and then
+    // nothing else tells that this is out of date.
     std::lock_guard lock{engine->_mutex};
     for (auto const &[key, change] : engine->_changes) {
       if (_is_head(change.value.get(), key)) {
         heads.push_back(change.value);
+      }
+      if (change.value || change.is_all_removed) {
         _early.insert(key);
       }
+      _removed.insert(change.removed.begin(), change.removed.end());
     }
   }
 
@@ -248,7 +252,7 @@ private:
       Record const          record = Record::copy_of(hit.data);
       std::vector<uint64_t> keys;
       if (record.magic != RECORD_MAGIC || record.size() != hit.len || !record.has_alternates || !record.header_size ||
-          _early.contains(record.object_key) || _engine->_db->get_keys(hit.data, keys) != 0 ||
+          _early.contains(record.object_key) || _removed.contains(record.id) || _engine->_db->get_keys(hit.data, keys) != 0 ||
           std::ranges::find(keys, db_key(record.object_key)) == keys.end()) {
         continue;
       }
@@ -277,7 +281,8 @@ private:
   FragmentScan                         *_scan;
   EThread                              *_thread;
   std::shared_ptr<HashDB::Scan>         _values;
-  std::unordered_set<CacheKey, KeyHash> _early; ///< Of the heads that this started with.
+  std::unordered_set<CacheKey, KeyHash> _early;   ///< For which nothing that the database has counts.
+  std::unordered_set<uint64_t>          _removed; ///< What the database could still have when this was started, though it is gone.
   bool                                  _is_loading = false;
   bool                                  _is_over    = false;
 };
